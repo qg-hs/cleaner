@@ -24,9 +24,13 @@
 #import "NSButton+Extension.h"
 #import "NSFileManager+Extension.h"
 #import <QMUICommon/LMAppThemeHelper.h>
+#import "PkgUninstallManager.h"
 
 @interface McUninstallDetailViewController () {
     LMLocalApp *_soft;
+    NSUInteger _rescanGeneration;
+    BOOL _isRescanning;
+    NSMutableDictionary<NSString *, NSNumber *> *_manualSelectionOverrides;
 }
 
 @property (weak) IBOutlet NSImageView *appIcon;
@@ -113,7 +117,10 @@
 -(void)setSoft:(LMLocalApp *)soft{
     NSLog(@"%s, soft:%@", __FUNCTION__, soft);
     _soft = soft;
-   
+    _manualSelectionOverrides = [NSMutableDictionary dictionary];
+    _rescanGeneration++;
+    NSUInteger currentGeneration = _rescanGeneration;
+
     self.appIcon.image = _soft.icon;
     self.appName.stringValue = _soft.showName;
     self.lastUsed.stringValue = [QMSoftwareHelp dateDistance:_soft.lastUsedDate];
@@ -121,7 +128,49 @@
     [self.outlineView reloadData];
     [self.outlineView expandItem:nil expandChildren:YES];
     [self updateCheckAllBtn];
+
+    if (!soft) {
+        _isRescanning = NO;
+        [self updateOkBtnState];
+        return;
+    }
+
+    // 进入卸载详情时触发单应用异步实时重扫，捕获缓存期内新产生的残留项，重扫期间临时禁用删除按钮避免并发竞态
+    _isRescanning = YES;
     [self updateOkBtnState];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        [LMLocalApp invalidateLaunchDaemonCache];
+        if ([PkgUninstallManager pkgList].count == 0) {
+            [PkgUninstallManager searchAllPkgList];
+        }
+        [soft scanFileItems:AppSingleRescan];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || strongSelf->_rescanGeneration != currentGeneration || strongSelf->_soft != soft) {
+                return;
+            }
+            strongSelf->_isRescanning = NO;
+            // 若用户在重扫期间已手动调整勾选状态，恢复用户的手动选择
+            if (strongSelf->_manualSelectionOverrides.count > 0) {
+                for (LMFileGroup *group in soft.fileItemGroup) {
+                    for (LMFileItem *fileItem in group.filePaths) {
+                        NSNumber *overrideState = strongSelf->_manualSelectionOverrides[fileItem.path];
+                        if (overrideState != nil) {
+                            fileItem.isSelected = overrideState.boolValue;
+                        }
+                    }
+                }
+            }
+            strongSelf.totalSize.stringValue = [NSString stringFromDiskSize:soft.totalSize];
+            [strongSelf.outlineView reloadData];
+            [strongSelf.outlineView expandItem:nil expandChildren:YES];
+            [strongSelf updateCheckAllBtn];
+            [strongSelf updateOkBtnState];
+        });
+    });
 }
 
 - (LMLocalApp *)soft {
@@ -129,6 +178,8 @@
 }
 
 - (IBAction)cancelClicked:(id)sender {
+    _rescanGeneration++;
+    _isRescanning = NO;
     [self.view.window.windowController showUninstallListView];
 }
 
@@ -324,6 +375,9 @@
     if (item != nil && [item isKindOfClass:LMFileItem.class]) {
         LMFileItem *fileItem = (LMFileItem *)item;
         fileItem.isSelected = !fileItem.isSelected;
+        if (fileItem.path.length > 0) {
+            _manualSelectionOverrides[fileItem.path] = @(fileItem.isSelected);
+        }
         id parentItem = [self.outlineView parentForItem:item];
         
           if (@available(macOS 10.13, *)) {
@@ -341,6 +395,9 @@
         } 
         for (LMFileItem *fileItem in groupItem.filePaths) {
             fileItem.isSelected = state;
+            if (fileItem.path.length > 0) {
+                _manualSelectionOverrides[fileItem.path] = @(fileItem.isSelected);
+            }
         }
         if (@available(macOS 10.13, *)) {
             [self.outlineView reloadData];
@@ -378,7 +435,7 @@
 
 - (void)updateOkBtnState {
     BOOL unCheckAll = [self isAllItemUnCheck];
-    [self.okBtn setEnabled:!unCheckAll];
+    [self.okBtn setEnabled:(!unCheckAll && !_isRescanning)];
 }
 
 
@@ -392,6 +449,9 @@
     for (LMFileGroup *group in self.soft.fileItemGroup) {
         for (LMFileItem *fileItem in group.filePaths) {
             fileItem.isSelected = isCheckAll;
+            if (fileItem.path.length > 0) {
+                _manualSelectionOverrides[fileItem.path] = @(isCheckAll);
+            }
         }
     }
     [self.outlineView reloadData];
@@ -399,6 +459,10 @@
 }
 
 - (IBAction)okClicked:(id)sender {
+    if (_isRescanning) {
+        return;
+    }
+    _rescanGeneration++;
     [self.view.window.windowController uninstallSoft:_soft];
 }
 @end

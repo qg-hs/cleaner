@@ -52,6 +52,14 @@
 
 ## 版本更新日志 (Changelog)
 
+### `v2.0.3` (2026-12-04)
+
+- **应用卸载模块深度扫描与彻底清理重构**：
+  - **补齐现代 macOS 残留扫描目录**：新增 `HTTPStorages`、`Cookies`、`WebKit`（默认勾选）、`Group Containers`、`Application Scripts`、`Preferences/ByHost`、`SyncedPreferences`、`ApplicationRecentDocuments`、`/Library/PrivilegedHelperTools`、`PreferencePanes` 等高频残留路径，并内置系统保留目录保护白名单。
+  - **重构匹配引擎与多包合并检索**：聚合相同 BundleID 合并子包（如 `App.app` + `App-dev.app`）全部名称与元数据，兼容 `-updater`/`_cache`/`.ShipIt`/多段 TeamID 前缀及 `.com.apple.containermanagerd.metadata.plist` 容器元数据；修复 `removeSubPathIfExist:` 误删同级前缀路径及 `LaunchDaemons` 仅按文件名过滤导致漏检的问题。
+  - **修复删除执行链路与回写复活**：卸载前自动定位并终止主应用及 `.app` 内部全部子进程（如 Electron Helper/Updater），严格按「停进程 → `launchctl bootout` 卸载守护进程 → 删除文件 → `lstat` 校验 → `defaults delete` 清理 `cfprefsd` 缓存」顺序执行，防止运行中进程或系统缓存回写残留。
+  - **动态 Pkg 收据匹配与详情实时重扫**：支持基于 `pkgutil --pkgs` 动态匹配应用安装包收据；修复 `LMFileItem` 误走 `mdls` 导致缓存大小显示 `0 B` 及 `uninstall.xml` 格式错误；进入“卸载详情”时异步实时重扫单应用以捕获最新残留。
+
 ### `v2.0.2` (2026-11-27)
 
 - **修复浏览器垃圾清理引发 Chrome 控制台扩展报错的问题**：
@@ -214,17 +222,17 @@ pod install
 
 项目通过 [`.github/workflows/package.yml`](.github/workflows/package.yml) 配置了完整的 GitHub Actions 流水线：
 
-1. 修改 [`Cleaner/Info.plist`](Cleaner/Info.plist) 与 [`Tools/CleanerMonitor/CleanerMonitor/CleanerMonitor-Info.plist`](Tools/CleanerMonitor/CleanerMonitor/CleanerMonitor-Info.plist) 中的 `CFBundleShortVersionString`（当前版本 `2.0.2`）。
+1. 修改 [`Cleaner/Info.plist`](Cleaner/Info.plist) 与 [`Tools/CleanerMonitor/CleanerMonitor/CleanerMonitor-Info.plist`](Tools/CleanerMonitor/CleanerMonitor/CleanerMonitor-Info.plist) 中的 `CFBundleShortVersionString`（当前版本 `2.0.3`）。
 2. 提交代码并推送带有 `v` 前缀的 Git Tag：
    ```bash
    git add -A
-   git commit -m "release: v2.0.2"
-   git tag v2.0.2
+   git commit -m "release: v2.0.3"
+   git tag v2.0.3
    git push origin master
-   git push origin v2.0.2
+   git push origin v2.0.3
    ```
-3. GitHub Actions 将自动触发并行构建矩阵（`arm64` / `x86_64` / `universal`），并在构建完成后自动创建 `v2.0.2` GitHub Release 挂载全部 `.dmg`、`.zip` 和 `SHA256SUMS.txt`。
-4. 已运行的 `cleaner` 状态栏客户端 (`LMGitHubUpdater`) 检测到新版本后将自动亮起设置红点，用户点击 **`发现新版本 v2.0.2（点击热更）`** 即可直接完成流式下载、解压替换与自动重启。
+3. GitHub Actions 将自动触发并行构建矩阵（`arm64` / `x86_64` / `universal`），并在构建完成后自动创建 `v2.0.3` GitHub Release 挂载全部 `.dmg`、`.zip` 和 `SHA256SUMS.txt`。
+4. 已运行的 `cleaner` 状态栏客户端 (`LMGitHubUpdater`) 检测到新版本后将自动亮起设置红点，用户点击 **`发现新版本 v2.0.3（点击热更）`** 即可直接完成流式下载、解压替换与自动重启。
 
 ---
 

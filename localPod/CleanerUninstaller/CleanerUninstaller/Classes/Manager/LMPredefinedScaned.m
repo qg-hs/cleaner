@@ -383,13 +383,13 @@
     
     NSDictionary *uninstall = settings[@"uninstall"];
     if (uninstall) {
-        NSArray *trash = zap[@"trash"];
+        NSArray *trash = uninstall[@"trash"];
         [self addStringOrArray:trash ToArray:pathsInSettings];
         
-        NSArray *rmdir = zap[@"rmdir"];
+        NSArray *rmdir = uninstall[@"rmdir"];
         [self addStringOrArray:rmdir ToArray:pathsInSettings];
         
-        NSArray *delete = zap[@"delete"];
+        NSArray *delete = uninstall[@"delete"];
         [self addStringOrArray:delete ToArray:pathsInSettings];
     }
     return pathsInSettings;
@@ -492,7 +492,7 @@
     NSRegularExpression *regexVar = [NSRegularExpression regularExpressionWithPattern:@"#\\{version.major\\}"
                                                                               options:NSRegularExpressionCaseInsensitive
                                                                                     error:nil];
-    if(replaceStr || versionStr || [replaceStr rangeOfString:@"version.major"].location == NSNotFound){
+    if(!replaceStr || !versionStr || [replaceStr rangeOfString:@"version.major"].location == NSNotFound){
         return replaceStr;
     }
     

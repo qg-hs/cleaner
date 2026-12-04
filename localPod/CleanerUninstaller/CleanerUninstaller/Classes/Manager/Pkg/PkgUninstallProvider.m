@@ -10,9 +10,28 @@
 #import "PkgUninstallManager.h"
 #import <QMCoreFunction/QMShellExcuteHelper.h>
 #import <QMCoreFunction/NSString+PathExtension.h>
+#import <QMCoreFunction/NSString+Extension.h>
 #import <QMCoreFunction/McCoreFunction.h>
 
-#define kProtectPathArray @[ @"/", @"/Library",@"/Library/Filesystems",@"/Library/Extensions",@"/System", @"/Applications", @"/bin", @"/cores", @"/sbin", @"/usr",@"/Library/PreferencePanes",@"/Library/LaunchAgents",@"/Library/LaunchDaemons",[@"~/Library/LaunchAgents" stringByExpandingTildeInPathIgnoreSandbox],[@"~/Library/" stringByExpandingTildeInPathIgnoreSandbox],[@"~/.Trash" stringByExpandingTildeInPathIgnoreSandbox],[@"~/Library/PreferencePanes" stringByExpandingTildeInPathIgnoreSandbox] ]
+#define kProtectPathArray @[ \
+    @"/", @"/Library", @"/Library/Application Support", @"/Library/Caches", @"/Library/Preferences", \
+    @"/Library/Logs", @"/Library/Filesystems", @"/Library/Extensions", @"/Library/PreferencePanes", \
+    @"/Library/LaunchAgents", @"/Library/LaunchDaemons", @"/Library/StartupItems", @"/Library/PrivilegedHelperTools", \
+    @"/System", @"/Applications", @"/Users", @"/Users/Shared", @"/bin", @"/cores", @"/sbin", \
+    @"/usr", @"/usr/local", @"/usr/local/bin", @"/usr/local/lib", @"/opt", @"/opt/homebrew", \
+    [@"~/Library/LaunchAgents" stringByExpandingTildeInPathIgnoreSandbox], \
+    [@"~/Library/LaunchDaemons" stringByExpandingTildeInPathIgnoreSandbox], \
+    [@"~/Library/Application Support" stringByExpandingTildeInPathIgnoreSandbox], \
+    [@"~/Library/Caches" stringByExpandingTildeInPathIgnoreSandbox], \
+    [@"~/Library/Preferences" stringByExpandingTildeInPathIgnoreSandbox], \
+    [@"~/Library/Logs" stringByExpandingTildeInPathIgnoreSandbox], \
+    [@"~/Library/Containers" stringByExpandingTildeInPathIgnoreSandbox], \
+    [@"~/Library/Group Containers" stringByExpandingTildeInPathIgnoreSandbox], \
+    [@"~/Library" stringByExpandingTildeInPathIgnoreSandbox], \
+    [@"~/Library/" stringByExpandingTildeInPathIgnoreSandbox], \
+    [@"~/.Trash" stringByExpandingTildeInPathIgnoreSandbox], \
+    [@"~/Library/PreferencePanes" stringByExpandingTildeInPathIgnoreSandbox] \
+]
 
 typedef enum {
     BundlePkgCategory = 0,
@@ -150,10 +169,6 @@ typedef enum {
 
 
     for (NSString *fileItem in files) {
-        if([fileItem  isEqualToString:@"/Applications/BeeCut.app/Contents/Frameworks/WXCommonUtils.framework/Versions/A/Resources/UnlimitedWebResource/img/logo@2.png"]){
-            NSLog(@"....3123");
-        }
-        
         BOOL isDir;
         BOOL isExist = [_fileManager fileExistsAtPath:fileItem isDirectory:&isDir];
 //        if (!isDir) {
@@ -220,9 +235,8 @@ typedef enum {
     PkgFileNode *superNode = nil;
     for (PkgFileNode *subNode in pkgFileNode.subNodes) {
         if (!subNode.isDir) {continue;}
-        //不能简单的用containsString判断,因为 "img/logo.png" contains "img/logo" 了.但 2 者是同级目录.并不是父子关系.
-        NSString *insertNodeParentDir = [node.path stringByDeletingLastPathComponent];
-        if ([node.path containsString:subNode.path] && [insertNodeParentDir containsString:subNode.path]) {
+        // 严格按目录层级判断父子关系，防止前缀相似目录误判
+        if ([subNode.path isParentPath:node.path]) {
             superNode = subNode;
             break;
         }
@@ -384,7 +398,7 @@ typedef enum {
 
     NSMutableArray<NSString *> *retArr = [NSMutableArray array];
     for (NSString *plistPath in plistPaths) {
-        NSString *plistPathRegex = [plistPath stringByAppendingString:@"*.plist"];
+        NSString *plistPathRegex = [plistPath stringByAppendingPathComponent:@"*.plist"];
         [retArr addObjectsFromArray:[self getAndRemovePathBy:plistPathRegex]];
     }
 

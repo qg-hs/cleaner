@@ -32,9 +32,12 @@ NS_ASSUME_NONNULL_BEGIN
 typedef enum {
     AppTrashLeftover = 0, //卸载残留模块扫描(用户主动拖 app 到Trash目录)
     AppUninstall = 1,   //软件卸载模块扫描
+    AppSingleRescan = 2, //进入卸载详情页时单应用实时重扫
 }AppScanType;
 
 @interface LMLocalApp : NSObject <NSCopying>
++ (void)invalidateLaunchDaemonCache;
+
 - (instancetype)initWithPath:(NSString *)bundlePath;
 - (void) scanFileItems:(AppScanType)scanType;
 
@@ -43,6 +46,9 @@ typedef enum {
 - (void) simpleMerge:(LMLocalApp *)app;
 - (void) bothScanCompleteMerge:(LMLocalApp *)app;
 - (void) resetScanStateMerge:(LMLocalApp *)app;
+
+- (BOOL)hasRunningProcessesForSelectedBundles;
+- (void)terminateRunningProcessesForSelectedBundles;
 
 - (void) delSelectedItem;
 - (void) cleanDeletedItems;
@@ -53,13 +59,9 @@ typedef enum {
 @property (nonatomic, readonly, strong) NSString            *showName;
 @property (nonatomic, readonly, strong) NSString            *executableName;
 @property (nonatomic, readonly, strong) NSString            *version;
-//@property (nonatomic, readonly, strong) NSString          *buildVersion;
-//@property (nonatomic, readonly, strong) NSString          *copyright;
 @property (nonatomic, readonly, strong) NSString            *bundlePath;
-//@property (nonatomic, readonly, strong) NSString          *minSystem;
 @property (nonatomic, readonly, strong) NSNumber            *bundleSize;
 @property (nonatomic, readonly, strong) NSDate              *lastUsedDate;
-//@property (nonatomic, readonly, strong) NSDate            *createDate;
 @property (nonatomic, readonly, strong) NSImage             *icon;
 @property (nonatomic, readonly, assign) NSInteger           totalSize;
 @property (nonatomic, readonly) NSInteger                   fileItemCount;

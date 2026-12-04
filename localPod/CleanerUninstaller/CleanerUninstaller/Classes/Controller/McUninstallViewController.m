@@ -451,6 +451,7 @@
                 [tableView reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:index] columnIndexes:[NSIndexSet indexSetWithIndex:1]];
                 isUninstalling = NO;
             }
+            [self enableHeaderCol:YES];
             [self openUninstalTrashCheckTips];
             break;
         }
@@ -914,11 +915,16 @@ BOOL isAppRunningBundleId(NSString *bundelId){
     }
     
     NSLog(@"%s, %@", __FUNCTION__, software);
-    if ( (software.bundleID && [self checkIsAppRunning:software]) || cleanerLiteCheck) {
+    BOOL appRunning = [self checkIsAppRunning:software];
+    if (appRunning || cleanerLiteCheck) {
         BOOL isContinue = [self showIsKillingAppAlert:software.showName appPath:software.bundlePath];
         if (!isContinue) {
             return;
-        }        
+        }
+        // 确认强制退出后终止 CleanerLite Monitor（主应用及 .app 内部子进程将在 delSelectedItem 最前置阶段异步强杀）
+        if (cleanerLiteCheck) {
+            [self killAppOfBundle:cleanerLiteMonitorBundleId];
+        }
     }
     //get selectedItems
     isUninstalling = true;
@@ -940,38 +946,12 @@ BOOL isAppRunningBundleId(NSString *bundelId){
 //    }
 }
 
-// 会判断 bundle 删除是否勾选.
+// 会判断 bundle 删除是否勾选，并检测主应用及 .app 内部所有运行中的子进程（如 Electron Helper/Updater）
 - (BOOL) checkIsAppRunning:(LMLocalApp *)soft {
-    
-    NSArray *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:soft.bundleID];
-    if ([apps count] > 0) {
-        LMFileGroup *bundleGroup = [soft groupByType:LMFileTypeBundle];
-        for (NSRunningApplication *app in apps) {
-            for (LMFileItem *bundleItem in bundleGroup.filePaths) {
-                if (!bundleItem.isSelected)
-                    continue;
-                if ([app.bundleURL.path isEqualToString:bundleItem.path]) {
-                    return YES;
-                }
-            }
-        }
-
-        // VMware需要判断是否勾选了虚拟机文件
-        if ([soft.bundleID isEqualToString:@"com.vmware.fusion"]) {
-            LMFileGroup *otherGroup = [soft groupByType:LMFileTypeOther];
-            for (NSRunningApplication *app in apps) {
-                for (LMFileItem *item in otherGroup.filePaths) {
-                    if (!item.isSelected)
-                        continue;
-                    if ([app.bundleIdentifier isEqualToString:soft.bundleID]) {
-                        return YES;
-                    }
-                }
-            }
-        }
+    if (!soft) {
+        return NO;
     }
-    
-    return NO;
+    return [soft hasRunningProcessesForSelectedBundles];
 }
 
 - (BOOL) checkIsAppRunningWithBundleId:(NSString *)bundleId hostApp:(LMLocalApp *)hostSoft{

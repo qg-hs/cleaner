@@ -10,6 +10,8 @@
 #import <QMCoreFunction/NSString+Extension.h>
 #import <QMCoreFunction/McCoreFunction.h>
 #import <QMCoreFunction/LoginItemManager.h>
+#import <sys/stat.h>
+#import <unistd.h>
 
 
 @interface LMFileGroup () {
@@ -67,34 +69,35 @@
 
 
 - (NSString *)description {
-    //    NSString *typeName = [NSString stringWithCString:LMFileTypeName[self.fileType]  encoding:NSASCIIStringEncoding];
     return [NSString stringWithFormat:@"GroupType: %ld, items:%@", (long)self.fileType, self.filePaths];
 }
 
 - (NSArray<LMFileItem *> *)filePaths {
-    NSArray *ret = [_fileItems copy];
-    return ret;
+    @synchronized (self) {
+        return [_fileItems copy];
+    }
 }
 
 
 - (void)setFilePaths:(NSArray<LMFileItem *> *)filePaths {
-    _fileItems = [filePaths mutableCopy];
-    _totalSize = 0;
-    for (LMFileItem *item in _fileItems) {
-        // 优化代码. fileGroup 大小计算应该依赖于子 Item 的大小, 不然会重复计算.
-//        _totalSize = _totalSize + [[NSFileManager defaultManager] diskSizeAtPath:item.path];
-        _totalSize = _totalSize + item.size;
-
+    @synchronized (self) {
+        _fileItems = [filePaths mutableCopy];
+        _totalSize = 0;
+        for (LMFileItem *item in _fileItems) {
+            _totalSize = _totalSize + item.size;
+        }
     }
 }
 
 // _totalSize的大小 是 merge, addItem, removeItem时改变.
 - (NSInteger)totalSize {
-    if (_totalSize < 0) {
-        NSLog(@"warnging _totalsize is %ld, reset to 0,", (long) _totalSize);
-        _totalSize = 0;
+    @synchronized (self) {
+        if (_totalSize < 0) {
+            NSLog(@"warnging _totalsize is %ld, reset to 0,", (long) _totalSize);
+            _totalSize = 0;
+        }
+        return _totalSize;
     }
-    return _totalSize;
 }
 
 - (BOOL)containsPath:(NSString *)path {
@@ -114,19 +117,21 @@
         }
 
         BOOL isParent = NO;
-        for (NSUInteger i = 0; i < [_fileItems count]; i++) {
-            LMFileItem *selfItem = _fileItems[i];
+        @synchronized (self) {
+            for (NSUInteger i = 0; i < [_fileItems count]; i++) {
+                LMFileItem *selfItem = _fileItems[i];
 
-            if ([selfItem.path isParentPath:item.path]) {
-                isParent = YES;
-                break;
-            }
+                if ([selfItem.path isParentPath:item.path]) {
+                    isParent = YES;
+                    break;
+                }
 
-            if ([item.path isParentPath:selfItem.path]) {
-                _totalSize -= _fileItems[i].size;
-                _totalSize += item.size;
-                _fileItems[i] = item;
-                isParent = YES;
+                if ([item.path isParentPath:selfItem.path]) {
+                    _totalSize -= _fileItems[i].size;
+                    _totalSize += item.size;
+                    _fileItems[i] = item;
+                    isParent = YES;
+                }
             }
         }
         if (isParent) {
@@ -138,36 +143,44 @@
 }
 
 - (void)removeItem:(LMFileItem *)item {
-    [_fileItems removeObject:item];
-    _totalSize -= item.size;
+    @synchronized (self) {
+        if ([_fileItems containsObject:item]) {
+            [_fileItems removeObject:item];
+            _totalSize -= item.size;
+        }
+    }
 }
 
 - (void)removeItemAtIndex:(NSUInteger)index {
-    if ([_fileItems count] > index) {
-        _totalSize -= _fileItems[index].size;
-        [_fileItems removeObjectAtIndex:index];
+    @synchronized (self) {
+        if ([_fileItems count] > index) {
+            _totalSize -= _fileItems[index].size;
+            [_fileItems removeObjectAtIndex:index];
+        }
     }
 }
 
 - (void)addFileItem:(LMFileItem *)item {
-    [_fileItems addObject:item];
-    _totalSize += item.size;
+    @synchronized (self) {
+        [_fileItems addObject:item];
+        _totalSize += item.size;
+    }
 }
 
 - (void)delSelectedItem:(void (^)(LMFileItem *deletedItem))itemDeletedHandler {
-    NSMutableArray *removedObjects = [NSMutableArray array];
-    for (LMFileItem *item in _fileItems) {
+    NSMutableArray<LMFileItem *> *removedObjects = [NSMutableArray array];
+    NSArray<LMFileItem *> *itemsSnapshot = self.filePaths;
+
+    for (LMFileItem *item in itemsSnapshot) {
         if (!item.isSelected) {
             continue;
         }
         NSLog(@"%s %@", __FUNCTION__, item.path);
 
-        
-        // TODO 是否需要下面的文件删除操作.
         BOOL stillNeedRemoveFile = TRUE;
         if (item.type == LMFileTypeBundle) {
-            // 为了弹窗提示, 提示杀进程的部分提到了前面.
-        } else if (item.type == LMFileTypeDaemon) {  //TODO 这个是否需要
+            // 进程清理已统一在 LMLocalApp delSelectedItem 最前置阶段执行
+        } else if (item.type == LMFileTypeDaemon) {
             [self launchUnloadItem:item];
         } else if (item.type == LMFileTypeKextWithBundleId) {
             stillNeedRemoveFile = FALSE;
@@ -183,44 +196,123 @@
             [self removeLoginItemBy:item];
         }
 
-
+        BOOL deleteSucceeded = YES;
         if (stillNeedRemoveFile && [self isFileExist:item.path]) {
             if (_fileType == LMFileTypeOther) {
                 [[McCoreFunction shareCoreFuction] cleanItemAtPath:item.path array:nil removeType:McCleanMoveTrashRoot];
             } else {
                 [[McCoreFunction shareCoreFuction] cleanItemAtPath:item.path array:nil removeType:McCleanRemoveRoot];
             }
+
+            // 校验真实删除结果，若仍存在则走 NSFileManager 兜底并记录具体错误
+            if ([self isFileExist:item.path]) {
+                NSError *fallbackError = nil;
+                if (_fileType == LMFileTypeOther) {
+                    [[NSFileManager defaultManager] trashItemAtURL:[NSURL fileURLWithPath:item.path]
+                                                  resultingItemURL:nil
+                                                             error:&fallbackError];
+                } else {
+                    [[NSFileManager defaultManager] removeItemAtPath:item.path error:&fallbackError];
+                }
+                if ([self isFileExist:item.path]) {
+                    deleteSucceeded = NO;
+                    NSLog(@"%s [WARN] failed to delete item at path: %@, error: %@", __FUNCTION__, item.path, fallbackError);
+                }
+            }
         }
-        //由于内部LSSharedFileListCreate方法，在10.11以后的系统已经不支持，苹果也没有给替换的解决方案，故去除该点
-        //[self removeLoginItems:item];
 
-        [removedObjects addObject:item];
-
-        item.isDeleted = YES;
+        if (deleteSucceeded) {
+            // 清理用户偏好设置 plist 后同步刷新 cfprefsd 内存缓存，防止系统回写复活
+            if (item.type == LMFileTypePreference) {
+                [self flushPreferenceCacheForPath:item.path];
+            }
+            [removedObjects addObject:item];
+            item.isDeleted = YES;
+        }
 
         if (itemDeletedHandler) {
             itemDeletedHandler(item);
         }
-
     }
+
     for (LMFileItem *removedItem in removedObjects) {
         [self removeItem:removedItem];
     }
 }
 
 - (void)cleanDeletedItem {
-    NSMutableArray *delectedItem = [NSMutableArray array];
-    for (LMFileItem *item in _fileItems) {
-        if (item.isDeleted) {
-            [delectedItem addObject:item];
+    @synchronized (self) {
+        NSMutableArray *delectedItem = [NSMutableArray array];
+        for (LMFileItem *item in _fileItems) {
+            if (item.isDeleted) {
+                [delectedItem addObject:item];
+            }
         }
+        [_fileItems removeObjectsInArray:delectedItem];
     }
-    [_fileItems removeObjectsInArray:delectedItem];
 }
 
+// 使用 lstat 判断路径是否存在，避免 fileExistsAtPath 漏掉悬空软链接
 - (BOOL)isFileExist:(NSString *)path {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    return [fm fileExistsAtPath:path];
+    if (path.length == 0) {
+        return NO;
+    }
+    struct stat st;
+    return lstat([path fileSystemRepresentation], &st) == 0;
+}
+
+- (void)runTaskAtPath:(NSString *)launchPath arguments:(NSArray<NSString *> *)arguments {
+    if (launchPath.length == 0) {
+        return;
+    }
+    @try {
+        NSTask *task = [[NSTask alloc] init];
+        task.launchPath = launchPath;
+        task.arguments = arguments ?: @[];
+        task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+        task.standardError = [NSFileHandle fileHandleWithNullDevice];
+        [task launch];
+        [task waitUntilExit];
+    } @catch (NSException *exception) {
+        NSLog(@"%s task failed (%@ %@): %@", __FUNCTION__, launchPath, arguments, exception);
+    }
+}
+
+- (void)flushPreferenceCacheForPath:(NSString *)plistPath {
+    if (plistPath.length == 0 || ![[plistPath pathExtension].lowercaseString isEqualToString:@"plist"]) {
+        return;
+    }
+    NSString *userPrefsRoot = [@"~/Library/Preferences" stringByExpandingTildeInPath];
+    NSString *byHostRoot = [userPrefsRoot stringByAppendingPathComponent:@"ByHost"];
+    BOOL isByHost = [plistPath hasPrefix:[byHostRoot stringByAppendingString:@"/"]];
+    BOOL isUserPref = [plistPath hasPrefix:[userPrefsRoot stringByAppendingString:@"/"]];
+    if (!isUserPref) {
+        return;
+    }
+
+    NSString *fileName = [plistPath lastPathComponent];
+    NSString *domain = [fileName stringByDeletingPathExtension];
+    if (isByHost) {
+        // ByHost 文件命名格式通常为 <domain>.<HostUUID>.plist
+        NSString *stripped = [domain stringByDeletingPathExtension];
+        if (stripped.length > 0) {
+            domain = stripped;
+        }
+    }
+
+    NSString *lowerDomain = [domain lowercaseString];
+    if (domain.length == 0
+        || [lowerDomain hasPrefix:@"com.apple."]
+        || [lowerDomain isEqualToString:@".globalpreferences"]
+        || [domain containsString:@"/"]) {
+        return;
+    }
+
+    if (isByHost) {
+        [self runTaskAtPath:@"/usr/bin/defaults" arguments:@[@"-currentHost", @"delete", domain]];
+    } else {
+        [self runTaskAtPath:@"/usr/bin/defaults" arguments:@[@"delete", domain]];
+    }
 }
 
 
@@ -231,25 +323,14 @@
 
 - (void)uninstallKextItemWithPath:(LMFileItem *)fileItem {
     NSLog(@"%s, %@", __FUNCTION__, fileItem);
-    
     [[McCoreFunction shareCoreFuction] uninstallKextWithPath:fileItem.path];
-    
 }
 
 - (void)removeLoginItemBy:(LMFileItem *)fileItem {
     NSLog(@"%s, %@", __FUNCTION__, fileItem);
-
-    // 注意 root 态的进程无法正常删除 LoginItem
-//    [[McCoreFunction shareCoreFuction] removeLoginItem:fileItem.path];
     [LoginItemManager removeLoginItemsByName:fileItem.path];
-
-//    NSString *loginItemName = fileItem.path;
-//    [self removeLoginItemByTerminal:loginItemName];
 }
 
-// LSSharedFileListRef等 api 过时,无法保证正常使用.
-// 注意 测试发现 root 态的进程无法正常删除 LoginItem. 用户态的进程可以正常删除
-// 但是 10.14的机器上发现,利用System Events删除 LoginItem 需要隐私设置(自动化权限)系统会弹出提醒.
 - (BOOL)removeLoginItemByTerminal:(NSString *)loginItemName {
     NSLog(@"%s remove loginItem:%@ by NSAppleScript", __FUNCTION__, loginItemName);
 
@@ -269,22 +350,31 @@
 }
 
 - (void)signalKillItem:(LMFileItem *)fileItem {
-    // 和 killProcess 冲突?
     NSLog(@"%s, %@", __FUNCTION__, fileItem);
 }
 
 
-//卸载launch
+// 卸载 LaunchAgent / LaunchDaemon（使用 NSTask 避免空格与命令注入问题，并兼容现代 macOS bootout）
 - (void)launchUnloadItem:(LMFileItem *)fileItem {
     NSLog(@"%s, %@", __FUNCTION__, fileItem);
-    if ([[[fileItem.path pathExtension] lowercaseString] isEqualToString:@"plist"]) {
-        NSString *commandString = [NSString stringWithFormat:@"launchctl unload %@", fileItem.path];
-        //普通权限
-        system([commandString UTF8String]);
-        //ROOT权限
-#ifndef DEBUG
+    if (![[[fileItem.path pathExtension] lowercaseString] isEqualToString:@"plist"]) {
+        return;
+    }
+
+    NSString *domainTarget = [NSString stringWithFormat:@"gui/%u", getuid()];
+    NSDictionary *plistDict = [NSDictionary dictionaryWithContentsOfFile:fileItem.path];
+    NSString *label = [plistDict[@"Label"] isKindOfClass:[NSString class]] ? plistDict[@"Label"] : nil;
+
+    // 优先通过现代 launchctl bootout 卸载，再用 unload -w 兜底
+    [self runTaskAtPath:@"/bin/launchctl" arguments:@[@"bootout", domainTarget, fileItem.path]];
+    [self runTaskAtPath:@"/bin/launchctl" arguments:@[@"unload", @"-w", fileItem.path]];
+    if (label.length > 0 && ![label.lowercaseString hasPrefix:@"com.apple."]) {
+        [self runTaskAtPath:@"/bin/launchctl" arguments:@[@"remove", label]];
+    }
+
+    // 系统级目录需要通过 Daemon 执行 root 权限卸载
+    if ([fileItem.path hasPrefix:@"/Library/"]) {
         [[McCoreFunction shareCoreFuction] unInstallPlist:fileItem.path];
-#endif
     }
 }
 
@@ -292,8 +382,10 @@
 - (id)copyWithZone:(NSZone *)zone {
     LMFileGroup *model = [[LMFileGroup allocWithZone:zone] init];
     model->_fileType = _fileType;
-    model->_totalSize = _totalSize;
-    model->_fileItems = [_fileItems mutableCopy];
+    @synchronized (self) {
+        model->_totalSize = _totalSize;
+        model->_fileItems = [_fileItems mutableCopy];
+    }
     return model;
 }
 

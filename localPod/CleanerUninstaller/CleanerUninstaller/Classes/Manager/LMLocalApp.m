@@ -10,12 +10,22 @@
 #import <QMCoreFunction/NSString+Extension.h>
 #import <QMCoreFunction/NSFileManager+Extension.h>
 #import <QMCoreFunction/NSArray+Extension.h>
+#import <QMCoreFunction/McCoreFunction.h>
 #import "LMPredefinedScaned.h"
 #import "LMLocalAppListManager.h"
+#import "LMSearchPath.h"
 #import "PkgUninstallManager.h"
 #import "LMUninstallXMLParseManager.h"
 #import "LMASRecentProjectsXMLParse.h"
+#import <libproc.h>
+#import <signal.h>
+#import <sys/stat.h>
+#import <unistd.h>
 
+
+static NSArray<NSDictionary *> *sLaunchPlistEntries = nil;
+static NSTimeInterval sLaunchPlistCacheTime = 0;
+static const NSTimeInterval kLaunchPlistCacheTTL = 10.0;
 
 @implementation LMDateWrapper
 - (instancetype)initWithDate:(NSDate *)date {
@@ -36,12 +46,8 @@
     NSString *_executableName;
     NSString *_version;
     NSString *_buildVersion;
-//    NSString  *copyright;
-//    NSString  *bundlePath;
-//    NSString  *minSystem;
     NSNumber *_bundleSize;
     LMDateWrapper *_lastUsedDate;
-//    NSDate    *createDate;
     NSDictionary *_infoDict;
 
     NSNumber *_totalSize;
@@ -55,7 +61,6 @@
     NSMutableArray<LMLocalApp *> *_otherSameBundleApps;
 
     NSArray<LMLoginItem *> *_loginItems;
-
 }
 
 @property(nonatomic, readonly, strong) NSDictionary *infoDict;
@@ -64,6 +69,92 @@
 
 @implementation LMLocalApp
 
++ (void)invalidateLaunchDaemonCache {
+    @synchronized (self) {
+        sLaunchPlistEntries = nil;
+        sLaunchPlistCacheTime = 0;
+    }
+}
+
++ (NSArray<NSDictionary *> *)cachedLaunchPlistEntries {
+    @synchronized (self) {
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (sLaunchPlistEntries && (now - sLaunchPlistCacheTime) < kLaunchPlistCacheTTL) {
+            return sLaunchPlistEntries;
+        }
+
+        NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        NSArray<NSString *> *daemonDirs = [LMSearchPath daemonPaths];
+
+        for (NSString *dirPath in daemonDirs) {
+            NSArray<NSString *> *subNames = [fileManager contentsOfDirectoryAtPath:dirPath error:NULL];
+            for (NSString *subName in subNames) {
+                if (![[subName pathExtension].lowercaseString isEqualToString:@"plist"]) {
+                    continue;
+                }
+                NSString *fullPath = [dirPath stringByAppendingPathComponent:subName];
+                NSDictionary *plistDict = [NSDictionary dictionaryWithContentsOfFile:fullPath];
+
+                NSString *normalizedFileName = [[subName stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
+                NSString *label = @"";
+                NSMutableArray<NSString *> *associatedBundleIDs = [NSMutableArray array];
+                NSMutableArray<NSString *> *programPaths = [NSMutableArray array];
+
+                if ([plistDict isKindOfClass:[NSDictionary class]]) {
+                    id rawLabel = plistDict[@"Label"];
+                    if ([rawLabel isKindOfClass:[NSString class]]) {
+                        label = [[((NSString *)rawLabel) stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
+                    }
+
+                    id assoc = plistDict[@"AssociatedBundleIdentifiers"];
+                    if ([assoc isKindOfClass:[NSString class]]) {
+                        NSString *norm = [[((NSString *)assoc) stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
+                        if (norm.length > 0) {
+                            [associatedBundleIDs addObject:norm];
+                        }
+                    } else if ([assoc isKindOfClass:[NSArray class]]) {
+                        for (id item in (NSArray *)assoc) {
+                            if ([item isKindOfClass:[NSString class]]) {
+                                NSString *norm = [[((NSString *)item) stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
+                                if (norm.length > 0) {
+                                    [associatedBundleIDs addObject:norm];
+                                }
+                            }
+                        }
+                    }
+
+                    id program = plistDict[@"Program"];
+                    if ([program isKindOfClass:[NSString class]] && [((NSString *)program) hasPrefix:@"/"]) {
+                        [programPaths addObject:program];
+                    }
+                    id programArgs = plistDict[@"ProgramArguments"];
+                    if ([programArgs isKindOfClass:[NSArray class]]) {
+                        for (id arg in (NSArray *)programArgs) {
+                            if ([arg isKindOfClass:[NSString class]] && [((NSString *)arg) hasPrefix:@"/"]) {
+                                [programPaths addObject:arg];
+                            }
+                        }
+                    } else if ([programArgs isKindOfClass:[NSString class]] && [((NSString *)programArgs) hasPrefix:@"/"]) {
+                        [programPaths addObject:programArgs];
+                    }
+                }
+
+                [entries addObject:@{
+                    @"path": fullPath,
+                    @"fileName": normalizedFileName ?: @"",
+                    @"label": label ?: @"",
+                    @"associatedBundleIDs": associatedBundleIDs,
+                    @"programPaths": programPaths
+                }];
+            }
+        }
+
+        sLaunchPlistEntries = [entries copy];
+        sLaunchPlistCacheTime = now;
+        return sLaunchPlistEntries;
+    }
+}
 
 - (instancetype)initWithPath:(NSString *)bundlePath {
     self = [super init];
@@ -83,9 +174,8 @@
         _predefinedScanner = [[LMPredefinedScaned alloc] init];
 #endif
 
-        //LMLocalApp的生成一种调用方式是在 App 卸载模块中,另一种调用方式是在 卸载残留检测中. 注意:PkgUninstallManager扫描所有 pkg 列表是在 pkg 卸载模块中, 单app 并不会扫描.
+        // _pkgProvider 在 scanFileItems 中延迟解析（确保 PkgUninstallManager searchAllPkgList 已完成）
         _pkgProvider = [[PkgUninstallManager shared] getProviderWithAppBundleId:self.bundleID];
-
     }
     return self;
 }
@@ -96,36 +186,37 @@
 }
 
 - (NSArray<LMFileGroup *> *)fileItemGroup {
-    NSArray *ret = [_fileItemGroup copy];
-    return ret;
+    @synchronized (self) {
+        return [_fileItemGroup copy];
+    }
 }
 
 - (NSArray<LMLocalApp *> *)otherSameBundleApps {
-    NSArray *ret = [_otherSameBundleApps copy];
-    return ret;
+    @synchronized (self) {
+        return [_otherSameBundleApps copy];
+    }
 }
 
-- (NSString *) getNameWithBundleId{
-    
+- (NSString *)getNameWithBundleId {
     NSString *returnStr = @"";
-    if(_appName){
+    if (_appName) {
         returnStr = [returnStr stringByAppendingString:_appName];
     }
     
     returnStr = [returnStr stringByAppendingString:@"#"];
-    if(_bundleID){
+    if (_bundleID) {
         returnStr = [returnStr stringByAppendingString:_bundleID];
     }
     return returnStr;
 }
 
 
-// 过滤出有效的 fileItemGroup->第一次完成扫描. 删除某些 Items 后都需要更新列表,  这里是实时获取的,性能不好
 - (NSArray<LMFileGroup *> *)validFileItemGroup {
+    NSArray<LMFileGroup *> *groups = self.fileItemGroup;
     NSMutableArray *ret = [[NSMutableArray alloc] init];
-    for (NSUInteger i = 0; i < [_fileItemGroup count]; i++) {
-        if ([_fileItemGroup[i].filePaths count] > 0) {
-            [ret addObject:_fileItemGroup[i]];
+    for (NSUInteger i = 0; i < [groups count]; i++) {
+        if ([groups[i].filePaths count] > 0) {
+            [ret addObject:groups[i]];
         }
     }
     return [ret copy];
@@ -133,11 +224,6 @@
 
 - (NSDictionary *)infoDict {
     if (!_infoDict) {
-        /*
-         获取info信息，先通过读取plist文件，这样的效率更高，如果读取失败(比如文件名不是Info.plist),
-         则直接调用infoDictionary方法获取到Info信息。
-         */
-
         NSDictionary *dict = nil;
         NSString *infoPath = [_bundlePath stringByAppendingString:@"/Contents/Info.plist"];
         if ([[NSFileManager defaultManager] fileExistsAtPath:infoPath]) {
@@ -158,9 +244,9 @@
 
 - (NSString *)bundleID {
     if (!_bundleID) {
-        //获取bundleID
         _bundleID = self.infoDict[(NSString *) kCFBundleIdentifierKey];
-        if ([_bundleID length] == 0) {
+        if (![_bundleID isKindOfClass:[NSString class]] || [_bundleID length] == 0) {
+            _bundleID = nil;
             return nil;
         }
     }
@@ -223,36 +309,22 @@
         if ([bundleVersionStr isKindOfClass:[NSString class]] && bundleVersionStr.length > 0)
             bundleVersion = [bundleVersionStr versionString];
 
-        //当两个版本号都不存在时，给定一个默认值
         if (!shortVersion && !bundleVersion)
             _version = @"0.0";
-
-        //当shortVersion不存在，采用bundleVersion
-        if (!shortVersion)
+        else if (!shortVersion)
             _version = bundleVersion;
-
-            //当bunleVerion不存在,采用shortVersion
         else if (!bundleVersion)
             _version = shortVersion;
-
-            //当两者相同时，仅保留shortVersion
         else if ([shortVersion isEqualToString:bundleVersion])
             _version = shortVersion;
-
-            //当shortVersion以bundleVersion开始或结尾，仅保留shortVersion
         else if ([shortVersion hasPrefix:bundleVersion] || [shortVersion hasSuffix:bundleVersion])
             _version = shortVersion;
-
-            //当bundleVersion以shortVersion开始或结尾，仅保留bundleVersion
         else if ([bundleVersion hasPrefix:shortVersion] || [bundleVersion hasSuffix:shortVersion])
             _version = bundleVersion;
-
-            //其它情况
         else {
             NSArray *shortItems = [shortVersion componentsSeparatedByString:@"."];
             NSArray *bundleItems = [bundleVersion componentsSeparatedByString:@"."];
 
-            //处理写法不一样：3.00与3.0.XXX,取位数长的版本号
             BOOL numberSame = YES;
             for (NSUInteger i = 0; i < shortItems.count && i < bundleItems.count; i++) {
                 if ([shortItems[i] intValue] != [bundleItems[i] intValue]) {
@@ -261,15 +333,10 @@
                 }
             }
 
-            //如果是相同的表达方式，取位数长的版本号
             if (numberSame)
                 _version = shortItems.count > bundleItems.count ? shortVersion : bundleVersion;
-
-                //否则认定是版本号+编译号
-            else {
+            else
                 _version = shortVersion;
-//                _buildVersion = bundleVersion;
-            }
         }
     }
     return _version;
@@ -277,7 +344,6 @@
 
 - (NSNumber *)bundleSize {
     if (!_bundleSize) {
-        //优先通过Spotlight来获取size和date
         MDItemRef item = MDItemCreate(kCFAllocatorDefault, (__bridge CFStringRef) _bundlePath);
         if (item) {
             NSNumber *size = (__bridge_transfer NSNumber *) MDItemCopyAttribute(item, kMDItemFSSize);
@@ -287,21 +353,18 @@
             CFRelease(item);
         } else {
             NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:_bundlePath error:NULL];
-
             NSNumber *size = attributes[NSFileSize];
             if (size && [size isKindOfClass:[NSNumber class]]) {
                 _bundleSize = size;
             }
         }
 
-        //通过逐层遍历去计算包大小
         if (!_bundleSize || [_bundleSize unsignedLongLongValue] == 0) {
             uint64 fileSize = [[NSFileManager defaultManager] diskSizeAtPath:_bundlePath];
             _bundleSize = @(fileSize);
         }
     }
     return _bundleSize;
-
 }
 
 - (NSDate *)lastUsedDate {
@@ -320,26 +383,19 @@
 }
 
 - (NSInteger)totalSize {
-//    if (!_totalSize) {
-    NSArray *groupArray = [_fileItemGroup copy];
-
+    NSArray *groupArray = self.fileItemGroup;
     NSInteger ret = 0;
     for (LMFileGroup *group in groupArray) {
         ret = ret + group.totalSize;
     }
     _totalSize = [[NSNumber alloc] initWithLong:ret];
-//    }
-
     return [_totalSize longValue];
 }
 
 - (NSImage *)icon {
-    //获取图标
-    NSImage *_icon;
+    NSImage *_icon = nil;
     @try {
-        NSImage *iconImage = nil;
-        iconImage = [[NSWorkspace sharedWorkspace] iconForFile:_bundlePath];
-
+        NSImage *iconImage = [[NSWorkspace sharedWorkspace] iconForFile:_bundlePath];
         if (iconImage != nil) {
             [iconImage setSize:NSMakeSize(32, 32)];
             _icon = iconImage;
@@ -349,9 +405,7 @@
         _icon = nil;
     }
 
-    //设置默认的图标
     if (!_icon) {
-        // 单例,只执行一次
         static NSImage *defaultIcon = nil;
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
@@ -394,27 +448,228 @@
     return size;
 }
 
+#pragma mark - Process Detection & Termination
+
+- (NSArray<NSNumber *> *)runningPIDsForSelectedBundles {
+    NSMutableSet<NSNumber *> *pids = [NSMutableSet set];
+    pid_t selfPid = getpid();
+
+    NSMutableArray<NSString *> *selectedBundlePaths = [NSMutableArray array];
+    LMFileGroup *bundleGroup = [self groupByType:LMFileTypeBundle];
+    for (LMFileItem *item in bundleGroup.filePaths) {
+        if (item.isSelected && item.path.length > 0) {
+            NSString *cleanPath = item.path;
+            while (cleanPath.length > 1 && [cleanPath hasSuffix:@"/"]) {
+                cleanPath = [cleanPath substringToIndex:cleanPath.length - 1];
+            }
+            [selectedBundlePaths addObject:cleanPath];
+        }
+    }
+
+    // 兼容 VMware 仅勾选虚拟机文件的场景
+    BOOL matchByBundleIDOnly = NO;
+    if (selectedBundlePaths.count == 0 && [self.bundleID isEqualToString:@"com.vmware.fusion"]) {
+        LMFileGroup *otherGroup = [self groupByType:LMFileTypeOther];
+        for (LMFileItem *item in otherGroup.filePaths) {
+            if (item.isSelected) {
+                matchByBundleIDOnly = YES;
+                break;
+            }
+        }
+    }
+
+    if (selectedBundlePaths.count == 0 && !matchByBundleIDOnly) {
+        return @[];
+    }
+
+    // 1. 通过 NSRunningApplication 匹配主应用进程
+    if (self.bundleID.length > 0) {
+        NSArray<NSRunningApplication *> *runningApps = [NSRunningApplication runningApplicationsWithBundleIdentifier:self.bundleID];
+        for (NSRunningApplication *app in runningApps) {
+            pid_t pid = app.processIdentifier;
+            if (pid <= 1 || pid == selfPid) {
+                continue;
+            }
+            if (matchByBundleIDOnly) {
+                [pids addObject:@(pid)];
+                continue;
+            }
+            NSString *appPath = app.bundleURL.path;
+            for (NSString *selectedPath in selectedBundlePaths) {
+                if ([appPath isEqualToString:selectedPath] || [selectedPath isParentPath:appPath]) {
+                    [pids addObject:@(pid)];
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. 通过 proc_listallpids + proc_pidpath 匹配 .app 内部所有子进程（Electron Helper/GPU/Renderer/ShipIt 等）
+    if (selectedBundlePaths.count > 0) {
+        int bufSize = proc_listallpids(NULL, 0);
+        if (bufSize > 0) {
+            int pidCount = bufSize + 64;
+            pid_t *pidList = (pid_t *)calloc((size_t)pidCount, sizeof(pid_t));
+            if (pidList) {
+                int actualCount = proc_listallpids(pidList, (int)(pidCount * (int)sizeof(pid_t)));
+                char pathBuf[PROC_PIDPATHINFO_MAXSIZE];
+                for (int i = 0; i < actualCount; i++) {
+                    pid_t pid = pidList[i];
+                    if (pid <= 1 || pid == selfPid) {
+                        continue;
+                    }
+                    int len = proc_pidpath(pid, pathBuf, sizeof(pathBuf));
+                    if (len <= 0) {
+                        continue;
+                    }
+                    NSString *procPath = [[NSString alloc] initWithBytes:pathBuf length:(NSUInteger)len encoding:NSUTF8StringEncoding];
+                    if (procPath.length == 0) {
+                        continue;
+                    }
+                    for (NSString *selectedPath in selectedBundlePaths) {
+                        NSString *prefix = [selectedPath stringByAppendingString:@"/"];
+                        if ([procPath hasPrefix:prefix] || [procPath isEqualToString:selectedPath]) {
+                            [pids addObject:@(pid)];
+                            break;
+                        }
+                    }
+                }
+                free(pidList);
+            }
+        }
+    }
+
+    return [pids allObjects];
+}
+
+- (BOOL)hasRunningProcessesForSelectedBundles {
+    return [self runningPIDsForSelectedBundles].count > 0;
+}
+
+- (void)terminateRunningProcessesForSelectedBundles {
+    NSArray<NSNumber *> *targetPids = [self runningPIDsForSelectedBundles];
+    if (targetPids.count == 0) {
+        return;
+    }
+
+    NSLog(@"%s terminating %lu processes for %@: %@", __FUNCTION__, (unsigned long)targetPids.count, self.showName, targetPids);
+
+    // 1. 优先优雅退出（SIGTERM / terminate）
+    for (NSNumber *pidNum in targetPids) {
+        pid_t pid = [pidNum intValue];
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (app) {
+            [app terminate];
+        } else {
+            kill(pid, SIGTERM);
+        }
+    }
+
+    // 短暂等待退出（最多 250ms）
+    for (int i = 0; i < 5; i++) {
+        BOOL anyAlive = NO;
+        for (NSNumber *pidNum in targetPids) {
+            if (kill([pidNum intValue], 0) == 0) {
+                anyAlive = YES;
+                break;
+            }
+        }
+        if (!anyAlive) {
+            return;
+        }
+        usleep(50 * 1000);
+    }
+
+    // 2. 仍未退出则强制终止（SIGKILL / forceTerminate + root 兜底）
+    for (NSNumber *pidNum in targetPids) {
+        pid_t pid = [pidNum intValue];
+        if (kill(pid, 0) != 0) {
+            continue;
+        }
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (app) {
+            [app forceTerminate];
+        }
+        if (kill(pid, 0) == 0) {
+            kill(pid, SIGKILL);
+        }
+        if (kill(pid, 0) == 0) {
+            [[McCoreFunction shareCoreFuction] killProcessByID:pid];
+        }
+    }
+
+    // 等待内核回收文件句柄（最多 300ms）
+    for (int i = 0; i < 6; i++) {
+        BOOL anyAlive = NO;
+        for (NSNumber *pidNum in targetPids) {
+            if (kill([pidNum intValue], 0) == 0) {
+                anyAlive = YES;
+                break;
+            }
+        }
+        if (!anyAlive) {
+            break;
+        }
+        usleep(50 * 1000);
+    }
+}
+
+static NSInteger deletionPriorityForFileType(LMFileType type) {
+    switch (type) {
+        case LMFileTypeSignal:
+            return 0;
+        case LMFileTypeDaemon:
+            return 1; // 优先卸载 LaunchAgents/LaunchDaemons，防止 KeepAlive 进程复活回写文件
+        case LMFileTypeLoginItem:
+            return 2;
+        case LMFileTypeKextWithPath:
+        case LMFileTypeKextWithBundleId:
+            return 3;
+        case LMFileTypeBundle:
+            return 4;
+        case LMFileTypeFileSystem:
+        case LMFileTypePreferencePane:
+            return 5;
+        default:
+            return 6;
+    }
+}
+
 - (void)delSelectedItem {
-    NSInteger progressMax = [self selectedCount] + [self.fileItemGroup count];
-    NSLog(@"%s, coutToDel:%ld", __FUNCTION__, progressMax);
+    NSArray<LMFileGroup *> *groupsSnapshot = self.fileItemGroup;
+    NSInteger progressMax = [self selectedCount] + [groupsSnapshot count];
+    if (progressMax <= 0) {
+        progressMax = 1;
+    }
+    NSLog(@"%s, coutToDel:%ld", __FUNCTION__, (long)progressMax);
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
         __block NSInteger progressCount = 0;
         self->_lastPostDate = [NSDate date];
 
+        // 1. 删除前先彻底终止关联进程及子进程，防止运行中进程回写偏好/缓存文件
+        [self terminateRunningProcessesForSelectedBundles];
+
+        // 2. 按依赖安全顺序排序执行删除（Daemon/LoginItem/Kext -> Bundle -> 残留数据）
+        NSArray<LMFileGroup *> *orderedGroups = [groupsSnapshot sortedArrayUsingComparator:^NSComparisonResult(LMFileGroup *g1, LMFileGroup *g2) {
+            NSInteger p1 = deletionPriorityForFileType(g1.fileType);
+            NSInteger p2 = deletionPriorityForFileType(g2.fileType);
+            if (p1 < p2) return NSOrderedAscending;
+            if (p1 > p2) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+
         NSMutableArray<LMFileItem *> *deleteBundleItems = [NSMutableArray array];
         NSInteger totalBundleCount = 0;
 
-        for (LMFileGroup *group in self.fileItemGroup) {
+        for (LMFileGroup *group in orderedGroups) {
             [self postDeletedProgressNotification:progressCount++ progressMax:progressMax isFinished:NO];
             
             if (group.fileType == LMFileTypeBundle) {
                 totalBundleCount = group.filePaths.count;
             }
             
-            // LMFileGroup deleteItems的时候,
             [group delSelectedItem:^(LMFileItem *_Nonnull delectedItem) {
-
-                if (delectedItem.type == LMFileTypeBundle) {
+                if (delectedItem.isDeleted && delectedItem.type == LMFileTypeBundle) {
                     [deleteBundleItems addObject:delectedItem];
                 }
 
@@ -422,13 +677,10 @@
                 [self postDeletedProgressNotification:progressCount++ progressMax:progressMax isFinished:NO];
             }];
         }
-        [self clearLeaveOverThingsAfterBundleRemove:deleteBundleItems withBundleCount: totalBundleCount];
 
-        // 发送清理完成事件
-        // 事件接受者做的操作:
-        // 1. isFinished 时,才会移除已被清理的项目
-        // 2. 显示进度  包括主界面/ CellView
-        
+        [self clearLeaveOverThingsAfterBundleRemove:deleteBundleItems withBundleCount:totalBundleCount];
+        [LMLocalApp invalidateLaunchDaemonCache];
+
         [self postDeletedProgressNotification:progressMax progressMax:progressMax isFinished:YES];
     });
 }
@@ -453,7 +705,7 @@
 }
 
 - (void)cleanDeletedItems {
-    for (LMFileGroup *group in _fileItemGroup) {
+    for (LMFileGroup *group in self.fileItemGroup) {
         [group cleanDeletedItem];
     }
 }
@@ -462,14 +714,10 @@
 - (void)postDeletedProgressNotification:(NSInteger)progressCount progressMax:(NSInteger)max isFinished:(BOOL)isFinished {
     float progress = (float) progressCount / max;
 
-    // 需要在子线程中调用，会卡子线程，保证两次postNotification的间隔大于progresView的animationTime， 以避免进度条回退。
-    // 这里对应的animationTime在McTableCellView中设置。
     while (_lastPostDate && [_lastPostDate timeIntervalSinceNow] > -0.02) {
         usleep(1000 * 20);
     }
-//    NSLog(@"%s, maxProgress:%ld, curProgress:%ld, progress:%f ", __FUNCTION__, max, progressCount, progress);
     dispatch_async(dispatch_get_main_queue(), ^{
-
         NSDictionary *userInfo = @{
                 LMNotificationKeyDelProgress: @(progress),
                 LMNotificationKeyIsDelFinished: @(isFinished)
@@ -477,15 +725,11 @@
         [[NSNotificationCenter defaultCenter] postNotificationName:LMNotificationDelectProgress object:self userInfo:userInfo];
     });
     _lastPostDate = [NSDate date];
-
 }
 
 
-//删除Dock中的Icon图标 =>只删除常驻类型的
+// 删除Dock中的Icon图标 =>只删除常驻类型的
 - (void)removeIconFromDock:(LMFileItem *)fileItem {
-    //读取Dock的配置文件，通过CFPreferences的API可以避免直接读文件不同步的问题
-
-    //persistent-apps 常驻在 Dock 栏的App\
     CFPreferencesAppSynchronize(CFSTR("com.apple.dock"));
     id apps = (__bridge_transfer NSArray *) CFPreferencesCopyAppValue(CFSTR("persistent-apps"), CFSTR("com.apple.dock"));
 
@@ -511,11 +755,8 @@
 
         NSString *dockName = [[filePath.lastPathComponent stringByDeletingPathExtension] lowercaseString];
 
-        //与名字绝对匹配
         if ([filePath hasPrefix:fileItem.path]) {
             [removeApps addObject:appInfo];
-
-            //判定垃圾桶中App与Dock中的相对应(在垃圾桶&&图标对应文件不存在&&文件名相似)
         } else if ([[fileItem.path stringByAbbreviatingWithTildeInPath] hasPrefix:@"~/.Trash"]
                 && ![[NSFileManager defaultManager] fileExistsAtPath:filePath]
                 && ([[self.appName lowercaseString] hasPrefix:dockName] ||
@@ -523,29 +764,23 @@
                 [dockName hasPrefix:[self.appName lowercaseString]] ||
                 [dockName hasPrefix:[self.executableName lowercaseString]] ||
                 [[fileItem.path.lastPathComponent lowercaseString] hasPrefix:dockName])) {
-
             [removeApps addObject:appInfo];
-
         }
-
     }
 
     if ([removeApps count] > 0) {
         apps = [apps arrayByRemoveObjectsFromArray:removeApps];
 
-        //写入Dock的配置文件
-        //通过CFPreferences的API可以避免直接读文件不同步的问题
         CFPreferencesSetAppValue(CFSTR("persistent-apps"), (__bridge CFArrayRef) apps, CFSTR("com.apple.dock"));
         CFPreferencesAppSynchronize(CFSTR("com.apple.dock"));
 
-        //杀死Dock进程(重启)
         system("killall Dock");
     }
 }
 
 
 - (NSString *)description {
-    return [NSString stringWithFormat:@"bundleId:%@\n isScanComplete:%hhd\n, appName:%@\n, showName:%@\n, version:%@\n, bundlePath:%@\n, lastUsedDate:%@\n, totalSize:%ld, icon:%p, fileItems:%@, ", self.bundleID, self.isScanComplete, self.appName, self.showName, self.version, self.bundlePath, self.lastUsedDate, self.totalSize, self.icon, self.fileItemGroup];
+    return [NSString stringWithFormat:@"bundleId:%@\n isScanComplete:%hhd\n, appName:%@\n, showName:%@\n, version:%@\n, bundlePath:%@\n, lastUsedDate:%@\n, totalSize:%ld, icon:%p, fileItems:%@, ", self.bundleID, self.isScanComplete, self.appName, self.showName, self.version, self.bundlePath, self.lastUsedDate, (long)self.totalSize, self.icon, self.fileItemGroup];
 }
 
 - (void)removeDup:(NSMutableArray<LMFileGroup *> *)fileItemGroup {
@@ -557,7 +792,6 @@
         for (LMFileItem *itemPath in searchArray) {
             BOOL exists = NO;
             for (int j = groupCount - 1; j >= 0; j--) {
-
                 if (j == i) continue;
 
                 if (filepathExistsAtGroup(itemPath, fileItemGroup[j])) {
@@ -572,16 +806,13 @@
         fileItemGroup[i].filePaths = [resultArray copy];
     }
 
-
-    //如果去重时删除了主Bundle
+    // 如果去重时删除了主Bundle
     LMFileGroup *bundleGroup = [self groupByType:LMFileTypeBundle inGroups:fileItemGroup];
     if ([bundleGroup.filePaths count] == 0) {
         [bundleGroup addFileItem:[LMFileItem itemWithPath:_bundlePath withType:LMFileTypeBundle]];
     }
 }
 
-// scanFileItems 可能来自两个不同的模块, 软件卸载 或者 卸载残留,
-// 为了做到App卸载全量扫描过程中,当界面退出时,及时停止扫描操作, 所以区分两种不同类型.
 - (void)scanFileItems:(AppScanType)scanType {
     LMLocalAppListManager *manager = [LMLocalAppListManager defaultManager];
 
@@ -592,29 +823,26 @@
         return;
     }
 
+    // 延迟解析 _pkgProvider，确保 PkgUninstallManager searchAllPkgList 完成后可动态命中
+    if (!_pkgProvider && self.bundleID.length > 0) {
+        _pkgProvider = [[PkgUninstallManager shared] getProviderWithAppBundleId:self.bundleID];
+    }
     // 使用 pkgutil 的搜索逻辑进行搜索
     [_pkgProvider searchAllItems];
     if (scanType == AppUninstall && manager.stopScaning) {
         return;
     }
-    //模糊匹配搜索 + 使用brew规则扫描的结果.
 
-
-    // fileItemGroups add的FileItemGroup不为空, 那么展示的时候怎么排除这些空的呢.
     [fileItemGroups addObject:[self searchBundles]];
     [fileItemGroups addObject:[self searchKext]];
     [fileItemGroups addObject:[self searchFileSystem]];
     [fileItemGroups addObject:[self searchPreferencePane]];
     [fileItemGroups addObject:[self searchLoginItem]];
-//    [fileItemGroup addObject:[self searchRunningApp]];
 
     if (scanType == AppUninstall && manager.stopScaning) {
         return;
     }
 
-    if (_bundleID && [_bundleID isEqualToString:@"com.google.android.studio"]) {
-        int a = 0;
-    }
     [fileItemGroups addObject:[self searchSupports]];
     if (scanType == AppUninstall && manager.stopScaning) {
         return;
@@ -624,7 +852,7 @@
     if (scanType == AppUninstall && manager.stopScaning) {
         return;
     }
-    [fileItemGroups addObject:[self searchStates]];  // 未知, mac 10.14 没有这个目录.
+    [fileItemGroups addObject:[self searchStates]];
 
     [fileItemGroups addObject:[self searchCrashReporters]];
     [fileItemGroups addObject:[self searchLogs]];
@@ -632,26 +860,22 @@
     [fileItemGroups addObject:[self searchLaunchDaemons:fileItemGroups]];
 
     [fileItemGroups addObject:[self searchOthers]];
-    //以下两个相当于对一些特殊的应用运营，Cleaner有自己的运营策略，所以这里不用
-//    [self searchSpecial];
-//    [self searchPlugin];
 
-//    NSLog(@"%s, before remove dup:%@", __FUNCTION__, fileItemGroup);
-
-    //去除重复或包含的路径(采用倒序的原因是如果出面重复尽量保留前面扫描的路径)
+    // 去除重复或包含的路径(采用倒序的原因是如果出现重复尽量保留前面扫描的路径)
     [self removeDup:fileItemGroups];
-
-    _totalSize = nil; //扫描后将_totalSize复位为nil, 下次取totalSize时将会重新计算大小。
-    _fileItemGroup = fileItemGroups;
 
     if (scanType == AppUninstall && manager.stopScaning) {
         return;
+    }
+
+    @synchronized (self) {
+        _totalSize = nil;
+        _fileItemGroup = fileItemGroups;
     }
     _isScanComplete = YES;
 }
 
 - (void)sendDebugInnerScanNotification:(NSString *)phraseName {
-
 #ifdef  DebugAppUninstallScanBySerial
     NSMutableDictionary *info = [NSMutableDictionary dictionary];
     [info setObject:self forKey:LMKeyScanProgressCurObject];
@@ -689,10 +913,10 @@
 - (LMFileGroup *)searchBundles {
     [self sendDebugInnerScanNotification:[LMFileItem getLMFileTypeName:LMFileTypeBundle]];
 
-    // 对于 application 这项, 可能存在多个同 bundleId 的 app,需要 merge 结果
     LMFileGroup *applicationItem = [self searchApplication];
-    if (self.otherSameBundleApps) {
-        for (LMLocalApp *otherApp in self.otherSameBundleApps) {
+    NSArray<LMLocalApp *> *others = self.otherSameBundleApps;
+    if (others.count > 0) {
+        for (LMLocalApp *otherApp in others) {
             LMFileGroup *otherApplicationItem = [otherApp searchApplication];
             [applicationItem merge:otherApplicationItem];
         }
@@ -703,31 +927,23 @@
     pkgSearchGroup.fileType = LMFileTypeBundle;
     pkgSearchGroup.filePaths = [self genFileItemArrayWithPaths:pkgSearchBundlePaths withType:LMFileTypeBundle];
 
-
     [applicationItem merge:pkgSearchGroup];
 
     return applicationItem;
 }
 
 - (LMFileGroup *)searchApplication {
-
     LMFileGroup *group = [[LMFileGroup alloc] init];
     group.fileType = LMFileTypeBundle;
-    NSArray *pathArray = @[self.bundlePath];
+    NSArray *pathArray = self.bundlePath ? @[self.bundlePath] : @[];
     group.filePaths = [self genFileItemArrayWithPaths:pathArray withType:LMFileTypeBundle];
-
     return group;
 }
 
 - (LMFileGroup *)searchKext {
     [self sendDebugInnerScanNotification:[LMFileItem getLMFileTypeName:LMFileTypeKextWithPath]];
 
-
     LMFileGroup *group = [[LMFileGroup alloc] init];
-
-    // brew规则 搜索到的kext 是 bundleid 类型的, 卸载时应该用" sudo kextunload -b  com.paragon-software.filesystems.ntfs"
-    // pkg 扫描规则扫到的 kext是路径, 卸载时应该用" sudo kextunload  /Library/Extensions/ufsd_NTFS.kext
-    // 为了防止冲突,只采用一种扫描结果,优先使用 pkg 扫描结果.
 
     NSArray *pkgKexts = [_pkgProvider scanKext];
     NSArray *predefineKexts = [_predefinedScanner scanKext];
@@ -743,12 +959,10 @@
 
     group.filePaths = filePaths;
     return group;
-
 }
 
 - (LMFileGroup *)searchFileSystem {
     [self sendDebugInnerScanNotification:[LMFileItem getLMFileTypeName:LMFileTypeFileSystem]];
-
 
     LMFileGroup *group = [[LMFileGroup alloc] init];
     group.fileType = LMFileTypeFileSystem;
@@ -763,15 +977,57 @@
 
 
 - (LMFileGroup *)searchPreferencePane {
-    [self sendDebugInnerScanNotification:[LMFileItem getLMFileTypeName:LMFileTypeFileSystem]];
-
+    [self sendDebugInnerScanNotification:[LMFileItem getLMFileTypeName:LMFileTypePreferencePane]];
 
     LMFileGroup *group = [[LMFileGroup alloc] init];
     group.fileType = LMFileTypePreferencePane;
-    NSArray *searchPaths = [_pkgProvider searchPreferencePane];
+
+    NSMutableSet<NSString *> *allSet = [NSMutableSet set];
+    NSArray *pkgPaths = [_pkgProvider searchPreferencePane];
+    if (pkgPaths.count > 0) {
+        [allSet addObjectsFromArray:pkgPaths];
+    }
+
+    // 直接扫描 /Library/PreferencePanes 与 ~/Library/PreferencePanes，同时校验 .prefPane 内部 Info.plist BundleID
+    NSArray<NSString *> *paneDirs = [LMSearchPath preferencePanePaths];
+    NSMutableArray *matchedByName = [self searchFiles:paneDirs options:kMcSearchByName | kMcSearchByBundleID suffixRegex:nil fileGroup:group];
+    [allSet addObjectsFromArray:matchedByName];
+
+    NSMutableSet<NSString *> *names = [NSMutableSet set];
+    NSMutableSet<NSString *> *shortNames = [NSMutableSet set];
+    NSMutableSet<NSString *> *bundleIDs = [NSMutableSet set];
+    NSMutableSet<NSString *> *companies = [NSMutableSet set];
+    NSMutableSet<NSString *> *bundlePaths = [NSMutableSet set];
+    [self collectMatchTokensForGroup:group outNames:names outShortNames:shortNames outBundleIDs:bundleIDs outCompanyNames:companies outBundlePaths:bundlePaths];
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *paneDir in paneDirs) {
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:paneDir error:NULL];
+        for (NSString *itemName in items) {
+            if (![[itemName pathExtension].lowercaseString isEqualToString:@"prefpane"]) {
+                continue;
+            }
+            NSString *fullPath = [paneDir stringByAppendingPathComponent:itemName];
+            NSString *infoPlist = [fullPath stringByAppendingPathComponent:@"Contents/Info.plist"];
+            NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:infoPlist];
+            NSString *paneBundleId = [dict[(NSString *)kCFBundleIdentifierKey] isKindOfClass:[NSString class]] ? dict[(NSString *)kCFBundleIdentifierKey] : nil;
+            NSString *normPaneBid = [[paneBundleId stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
+            if (normPaneBid.length == 0) {
+                continue;
+            }
+            for (NSString *bid in bundleIDs) {
+                if ([normPaneBid isEqualToString:bid]
+                    || ([bid containsString:@"."] && [normPaneBid hasPrefix:[bid stringByAppendingString:@"."]])) {
+                    [allSet addObject:fullPath];
+                    break;
+                }
+            }
+        }
+    }
 
     NSMutableArray *filePaths = [NSMutableArray array];
-    [filePaths addObjectsFromArray:[self genFileItemArrayWithPaths:searchPaths withType:LMFileTypePreferencePane]];
+    [filePaths addObjectsFromArray:[self genFileItemArrayWithPaths:[allSet allObjects] withType:LMFileTypePreferencePane]];
+    filePaths = [self removeDupInArray:filePaths];
     group.filePaths = filePaths;
 
     return group;
@@ -783,11 +1039,17 @@
     LMFileGroup *group = [[LMFileGroup alloc] init];
     group.fileType = LMFileTypeLoginItem;
     NSMutableArray *filePaths = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenNames = [NSMutableSet set];
 
-    LMLoginItem *loginItem = [LoginItemManager loginItemAt:self.bundlePath in:self->_loginItems];
-    if (loginItem) {
-        NSArray *searchLoginItem = @[loginItem.displayName];
-        [filePaths addObjectsFromArray:[self genFileItemArrayWithPaths:searchLoginItem withType:LMFileTypeLoginItem]];
+    for (LMLocalApp *app in [self allAppsIncludingMerged]) {
+        if (app.bundlePath.length == 0) {
+            continue;
+        }
+        LMLoginItem *loginItem = [LoginItemManager loginItemAt:app.bundlePath in:self->_loginItems];
+        if (loginItem && loginItem.displayName.length > 0 && ![seenNames containsObject:loginItem.displayName]) {
+            [seenNames addObject:loginItem.displayName];
+            [filePaths addObjectsFromArray:[self genFileItemArrayWithPaths:@[loginItem.displayName] withType:LMFileTypeLoginItem]];
+        }
     }
 
     group.filePaths = filePaths;
@@ -798,7 +1060,6 @@
     LMFileGroup *group = [[LMFileGroup alloc] init];
     group.fileType = LMFileTypeSignal;
     NSArray *predefineKillSignal = [_predefinedScanner scanSignal];
-    // TODO 正在运行的 app,没有适配 signal 或者 quit,也要杀死.
     NSMutableArray *filePaths = [NSMutableArray array];
     [filePaths addObjectsFromArray:[self genFileItemArrayWithPaths:predefineKillSignal withType:LMFileTypeSignal]];
     group.filePaths = filePaths;
@@ -810,15 +1071,10 @@
 
     LMFileGroup *group = [[LMFileGroup alloc] init];
     group.fileType = LMFileTypeSupport;
-    NSArray *searchPaths = @[@"/Library/Application Support",
-            [@"~/Library/Application Support" stringByExpandingTildeInPath]
-    ];
+    NSArray *searchPaths = [LMSearchPath supportPaths];
 
-//    if([self.bundleID isEqualToString:@"com.microsoft.edgemac.Canary"]){
-//        NSLog(@"");
-//    }
     NSMutableSet *allSets = [NSMutableSet set];
-    NSMutableArray *searchArray = [self searchFiles:searchPaths options:kMcSearchByName | kMcSearchByBundleID | kMcSearchByCompany suffixRegex:nil fileGroup: group];
+    NSMutableArray *searchArray = [self searchFiles:searchPaths options:kMcSearchByName | kMcSearchByBundleID | kMcSearchByCompany suffixRegex:nil fileGroup:group];
     [allSets addObjectsFromArray:searchArray];
     [allSets addObjectsFromArray:[_predefinedScanner scanSupports]];
     [allSets addObjectsFromArray:[_pkgProvider scanSupports]];
@@ -828,7 +1084,6 @@
     filePaths = [self removeDupInArray:filePaths];
     group.filePaths = filePaths;
 
-//    NSLog(@"_predefinedScanner searchSupports ... filePaths is %@", [[[_predefinedScanner scanSupports] valueForKey:@"description"] componentsJoinedByString:@""]);
     return group;
 }
 
@@ -838,12 +1093,8 @@
     LMFileGroup *group = [[LMFileGroup alloc] init];
     group.fileType = LMFileTypeCache;
 
-    NSString *tempPathT = NSTemporaryDirectory();
-    NSString *tempPathC = [[tempPathT stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"C"];
-    NSArray *searchPaths = @[@"/Library/Caches",
-            [@"~/Library/Caches" stringByExpandingTildeInPath],
-            tempPathT, tempPathC];
-    NSMutableArray *result = [self searchFiles:searchPaths options:kMcSearchByName | kMcSearchByBundleID | kMcSearchByCompany suffixRegex:nil fileGroup: group];
+    NSArray *searchPaths = [LMSearchPath cachesPaths];
+    NSMutableArray *result = [self searchFiles:searchPaths options:kMcSearchByName | kMcSearchByBundleID | kMcSearchByCompany suffixRegex:nil fileGroup:group];
     [result addObjectsFromArray:[_predefinedScanner scanCaches]];
     NSMutableArray *filePaths = [NSMutableArray array];
     [filePaths addObjectsFromArray:[self genFileItemArrayWithPaths:result withType:LMFileTypeCache]];
@@ -858,10 +1109,8 @@
     LMFileGroup *group = [[LMFileGroup alloc] init];
     group.fileType = LMFileTypePreference;
 
-    NSArray *searchPaths = @[@"/Library/Preferences",
-            [@"~/Library/Preferences" stringByExpandingTildeInPath]
-    ];
-    NSMutableArray *result = [self searchFiles:searchPaths options:kMcSearchByBundleID | kMcSearchByName suffixRegex:nil fileGroup: group];
+    NSArray *searchPaths = [LMSearchPath preferencesPaths];
+    NSMutableArray *result = [self searchFiles:searchPaths options:kMcSearchByBundleID | kMcSearchByName suffixRegex:nil fileGroup:group];
 
     [result addObjectsFromArray:[_predefinedScanner scanPreferences]];
 
@@ -878,10 +1127,11 @@
     LMFileGroup *group = [[LMFileGroup alloc] init];
     group.fileType = LMFileTypeState;
 
-    NSArray *searchPaths = @[
-            [@"~/Library/Saved Application State" stringByExpandingTildeInPath]
-    ];
-    NSMutableArray *result = [self searchFiles:searchPaths options:kMcSearchByBundleID suffixRegex:nil fileGroup: group];
+    NSMutableArray *result = [self searchFiles:[LMSearchPath statePaths] options:kMcSearchByBundleID suffixRegex:nil fileGroup:group];
+    // 补充扫描最近打开文档列表 (.sfl2 / .sfl3)，仅按 BundleID 精确匹配
+    NSArray *recentDocMatches = [self searchFiles:[LMSearchPath recentDocumentPaths] options:kMcSearchByBundleID suffixRegex:nil fileGroup:group];
+    [result addObjectsFromArray:recentDocMatches];
+
     [result addObjectsFromArray:[_predefinedScanner scanStates]];
     NSMutableArray *filePaths = [NSMutableArray array];
     [filePaths addObjectsFromArray:[self genFileItemArrayWithPaths:result withType:LMFileTypeState]];
@@ -896,17 +1146,17 @@
     LMFileGroup *group = [[LMFileGroup alloc] init];
     group.fileType = LMFileTypeReporter;
 
-    NSArray *searchPaths = @[@"/Library/Application Support/CrashReporter",
-            @"/Library/Logs/DiagnosticReports",
-            [@"~/Library/Application Support/CrashReporter" stringByExpandingTildeInPath],
-            [@"~/Library/Logs/DiagnosticReports" stringByExpandingTildeInPath]
-    ];
+    NSArray *searchPaths = [LMSearchPath crashReportPaths];
 
     /*
      ([0-9a-fA-F-]{5,})匹配FF6CC5AF-BAB1-5F5B
      ([0-9]{4}(-[0-9]{1,2}){2})匹配日期
+     兼容 macOS 12+ .ips 格式（如 AppName-2026-01-01-120000.ips）
      */
-    NSMutableArray *result = [self searchFiles:searchPaths options:kMcSearchByName | kMcSearchByBundleID | kMcSearchByCompany suffixRegex:@"_(([0-9a-fA-F-]{5,})|([0-9]{4}(-[0-9]{1,2}){2})).*" fileGroup: group];
+    NSMutableArray *result = [self searchFiles:searchPaths
+                                       options:kMcSearchByName | kMcSearchByBundleID | kMcSearchByCompany
+                                   suffixRegex:@"[_-](([0-9a-fA-F-]{5,})|([0-9]{4}(-[0-9]{1,2}){2})).*"
+                                     fileGroup:group];
     [result addObjectsFromArray:[_predefinedScanner scanCrashReporters]];
     NSMutableArray *filePaths = [NSMutableArray array];
     [filePaths addObjectsFromArray:[self genFileItemArrayWithPaths:result withType:LMFileTypeReporter]];
@@ -921,10 +1171,8 @@
     LMFileGroup *group = [[LMFileGroup alloc] init];
     group.fileType = LMFileTypeLog;
 
-    NSArray *searchPaths = @[@"/Library/Logs",
-            [@"~/Library/Logs" stringByExpandingTildeInPath]
-    ];
-    NSMutableArray *result = [self searchFiles:searchPaths options:kMcSearchByName | kMcSearchByBundleID | kMcSearchByCompany suffixRegex:nil fileGroup: group];
+    NSArray *searchPaths = [LMSearchPath logPaths];
+    NSMutableArray *result = [self searchFiles:searchPaths options:kMcSearchByName | kMcSearchByBundleID | kMcSearchByCompany suffixRegex:nil fileGroup:group];
     [result addObjectsFromArray:[_predefinedScanner scanLogs]];
     NSMutableArray *filePaths = [NSMutableArray array];
     [filePaths addObjectsFromArray:[self genFileItemArrayWithPaths:result withType:LMFileTypeLog]];
@@ -939,10 +1187,13 @@
     LMFileGroup *group = [[LMFileGroup alloc] init];
     group.fileType = LMFileTypeSandbox;
 
-    NSArray *searchPaths = @[
-            [@"~/Library/Containers" stringByExpandingTildeInPath]
-    ];
-    NSMutableArray *result = [self searchFiles:searchPaths options:kMcSearchByBundleID suffixRegex:nil fileGroup: group];
+    // 扫描 Containers、Group Containers 与 Application Scripts（仅按 BundleID 匹配确保安全）
+    NSMutableArray<NSString *> *sandboxSearchPaths = [NSMutableArray array];
+    [sandboxSearchPaths addObjectsFromArray:[LMSearchPath sandboxsPaths]];
+    [sandboxSearchPaths addObjectsFromArray:[LMSearchPath groupContainerPaths]];
+    [sandboxSearchPaths addObjectsFromArray:[LMSearchPath applicationScriptsPaths]];
+
+    NSMutableArray *result = [self searchFiles:sandboxSearchPaths options:kMcSearchByBundleID suffixRegex:nil fileGroup:group];
 
     [result addObjectsFromArray:[self containerFromPlist]];
     [result addObjectsFromArray:[_predefinedScanner scanSandboxs]];
@@ -955,75 +1206,106 @@
 }
 
 - (LMFileGroup *)searchLaunchDaemons:(NSMutableArray *)groups {
-
     [self sendDebugInnerScanNotification:[LMFileItem getLMFileTypeName:LMFileTypeDaemon]];
 
     LMFileGroup *group = [[LMFileGroup alloc] init];
     group.fileType = LMFileTypeDaemon;
 
-    NSArray *searchPaths = @[@"/Library/LaunchAgents",
-            @"/Library/LaunchDaemons",
-            @"/Library/StartupItems",
-            [@"~/Library/LaunchAgents" stringByExpandingTildeInPath],
-            [@"~/Library/LaunchDaemons" stringByExpandingTildeInPath]];
+    NSMutableSet<NSString *> *allSet = [NSMutableSet set];
 
-    NSMutableSet *allSet = [NSMutableSet set];
-//    if([self.appName containsString:@"MacBoos"]){
-//           NSLog(@"");
-//    }
-    //找到绝对匹配
-    NSArray *searchResult = [self searchFiles:searchPaths options:kMcSearchByBundleID suffixRegex:@"\\.plist" fileGroup: group];
-    [allSet addObjectsFromArray:searchResult];
+    NSMutableSet<NSString *> *names = [NSMutableSet set];
+    NSMutableSet<NSString *> *shortNames = [NSMutableSet set];
+    NSMutableSet<NSString *> *bundleIDs = [NSMutableSet set];
+    NSMutableSet<NSString *> *companies = [NSMutableSet set];
+    NSMutableSet<NSString *> *bundlePaths = [NSMutableSet set];
+    [self collectMatchTokensForGroup:group outNames:names outShortNames:shortNames outBundleIDs:bundleIDs outCompanyNames:companies outBundlePaths:bundlePaths];
 
-    //找到模糊匹配,然后根据里面的内容做二次判断
-    NSMutableArray *vaguenessArr = [NSMutableArray array];
-    NSArray *searchVaguenessResult = [self searchFiles:searchPaths options:kMcSearchByBundleID suffixRegex:@".{1,}\\.plist" fileGroup: group];
-    NSFileManager *fileManager = [NSFileManager defaultManager];
-    for (NSString *resultPath in searchVaguenessResult) {
-        //找到守护进程的Plist文件，然后再根据该文件找到可执行文件
-        NSDictionary *plistDict = [[NSDictionary alloc] initWithContentsOfFile:resultPath];
-        id programInfo = plistDict[@"Program"];
-        if (!programInfo) {
-            programInfo = plistDict[@"ProgramArguments"];
-            if (!programInfo) {
-                continue;
+    NSString *matchedNameFromXML = [self getMatchedNameFromXMLWithFileGroup:group];
+    matchedNameFromXML = [[matchedNameFromXML stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
+
+    NSRegularExpression *bundleIDRegex = [self buildBundleIDRegexWithBundleIDs:bundleIDs extraToken:matchedNameFromXML suffixRegex:nil];
+    BOOL selfIsAppleApp = [self.bundleID.lowercaseString hasPrefix:@"com.apple."];
+    BOOL selfIsCleanerApp = [self.bundleID.lowercaseString hasPrefix:@"com.cleaner."];
+
+    // 汇总当前应用所有已知目标路径（主/次 .app 路径 + 已扫到的支持文件等）
+    NSMutableArray<NSString *> *knownTargetPaths = [NSMutableArray arrayWithArray:[bundlePaths allObjects]];
+    for (LMFileGroup *existingGroup in groups) {
+        for (LMFileItem *fileItem in existingGroup.filePaths) {
+            if (fileItem.path.length > 0 && fileItem.path.pathComponents.count >= 3) {
+                [knownTargetPaths addObject:fileItem.path];
+            }
+        }
+    }
+
+    // 遍历全局缓存的 LaunchAgents/LaunchDaemons plist 元数据，支持按文件名、Label、AssociatedBundleIdentifiers 与 Program 路径反查
+    NSArray<NSDictionary *> *cachedEntries = [LMLocalApp cachedLaunchPlistEntries];
+    for (NSDictionary *entry in cachedEntries) {
+        NSString *plistPath = entry[@"path"];
+        NSString *fileName = entry[@"fileName"];
+        NSString *label = entry[@"label"];
+        NSArray<NSString *> *assocBundleIDs = entry[@"associatedBundleIDs"];
+        NSArray<NSString *> *programPaths = entry[@"programPaths"];
+
+        // 安全守卫：不误伤系统与本软件自身的守护进程
+        if (!selfIsAppleApp && ([fileName hasPrefix:@"com.apple."] || [label hasPrefix:@"com.apple."])) {
+            continue;
+        }
+        if (!selfIsCleanerApp && ([fileName hasPrefix:@"com.cleaner."] || [label hasPrefix:@"com.cleaner."])) {
+            continue;
+        }
+
+        BOOL matched = NO;
+
+        if (bundleIDRegex) {
+            NSString *fileNameNoExt = [fileName hasSuffix:@".plist"] ? [fileName substringToIndex:fileName.length - 6] : fileName;
+            if ([self regex:bundleIDRegex matchesString:fileNameNoExt]
+                || (label.length > 0 && [self regex:bundleIDRegex matchesString:label])) {
+                matched = YES;
             }
         }
 
-        //找到所有出现的路径
-        NSMutableArray *exeArray = [[NSMutableArray alloc] init];
-        if ([programInfo isKindOfClass:[NSArray class]]) {
-            for (NSString *program in programInfo) {
-                if ([program isKindOfClass:[NSString class]] &&
-                        [fileManager fileExistsAtPath:program]) {
-                    [exeArray addObject:program];
-                }
-            }
-        } else if ([programInfo isKindOfClass:[NSString class]]) {
-            if ([fileManager fileExistsAtPath:programInfo]) {
-                [exeArray addObject:programInfo];
-            }
-        }
-
-        //判定路径是否与所有扫描到的路径关联
-        for (NSString *exePath in exeArray) {
-            BOOL find = NO;
-            for (LMFileGroup *group in groups) {
-                for (LMFileItem *fileItem in group.filePaths) {
-                    if ([fileItem.path isEqualToString:exePath] ||
-                            [fileItem.path isParentPath:exePath]) {
-                        [vaguenessArr addObject:resultPath];
-                        find = YES;
+        if (!matched && assocBundleIDs.count > 0 && bundleIDs.count > 0) {
+            for (NSString *assoc in assocBundleIDs) {
+                for (NSString *bid in bundleIDs) {
+                    if ([assoc isEqualToString:bid]
+                        || ([bid containsString:@"."] && [assoc hasPrefix:[bid stringByAppendingString:@"."]])) {
+                        matched = YES;
                         break;
                     }
                 }
-                if (find) break;
+                if (matched) break;
             }
-            if (find) break;
+        }
+
+        if (!matched && programPaths.count > 0) {
+            for (NSString *progPath in programPaths) {
+                for (NSString *targetPath in knownTargetPaths) {
+                    if ([targetPath isEqualToString:progPath] || [targetPath isParentPath:progPath]) {
+                        matched = YES;
+                        break;
+                    }
+                }
+                if (matched) break;
+            }
+        }
+
+        if (matched) {
+            [allSet addObject:plistPath];
+            // 同步收集由该 LaunchDaemon 指向的 /Library/PrivilegedHelperTools 特权助手二进制
+            for (NSString *progPath in programPaths) {
+                if ([progPath hasPrefix:@"/Library/PrivilegedHelperTools/"]) {
+                    struct stat st;
+                    if (lstat([progPath fileSystemRepresentation], &st) == 0) {
+                        [allSet addObject:progPath];
+                    }
+                }
+            }
         }
     }
-    [allSet addObjectsFromArray:vaguenessArr];
 
+    // 直接扫描 /Library/PrivilegedHelperTools 中按 BundleID 命名的特权助手
+    NSArray *helperMatches = [self searchFiles:[LMSearchPath privilegedHelperPaths] options:kMcSearchByBundleID suffixRegex:nil fileGroup:group];
+    [allSet addObjectsFromArray:helperMatches];
 
     [allSet addObjectsFromArray:[_predefinedScanner scanLaunchDaemons]];
     [allSet addObjectsFromArray:[_pkgProvider scanLaunchDaemons]];
@@ -1035,35 +1317,20 @@
     return group;
 }
 
-//扫描其它文件
+// 扫描其它文件
 - (LMFileGroup *)searchOthers {
-
     [self sendDebugInnerScanNotification:[LMFileItem getLMFileTypeName:LMFileTypeOther]];
 
     LMFileGroup *group = [[LMFileGroup alloc] init];
     group.fileType = LMFileTypeOther;
-    NSArray *searchPaths = @[@"/Library",
-            [@"~/Library" stringByExpandingTildeInPath], @"/Users/Shared", [@"~/Library/WebKit" stringByExpandingTildeInPath]
-    ];
-    NSArray *array1 = [self searchFiles:searchPaths options:kMcSearchByCompany | kMcSearchByName | kMcSearchByBundleID suffixRegex:nil fileGroup: group];
+    NSArray *searchPaths = [LMSearchPath otherPaths];
+    NSArray *array1 = [self searchFiles:searchPaths options:kMcSearchByCompany | kMcSearchByName | kMcSearchByBundleID suffixRegex:nil fileGroup:group];
 
-//    searchPaths = @[[@"~/Pictures/" stringByExpandingTildeInPath],
-//                    [@"~/Movies" stringByExpandingTildeInPath],
-//                    [@"~/Music" stringByExpandingTildeInPath],
-//                    [@"~/Downloads" stringByExpandingTildeInPath],
-//                    [@"~/Documents" stringByExpandingTildeInPath],
-//                    [@"~/Desktop" stringByExpandingTildeInPath]];
-//    NSArray *array2 = [self searchFiles:searchPaths options:kMcSearchByName|kMcSearchByBundleID suffixRegex:nil];
-
-//    NSMutableArray *r esultArray = [[NSMutableArray alloc] initWithCapacity:array1.count+array2.count];
-
-
-    // 来自predefine,来源于预定策略.
     NSArray *predefineds = [_predefinedScanner scanOthers];
     NSArray *pkgSearchs = [_pkgProvider scanOthers];
     
-    NSInteger maxCount = array1.count + predefineds.count;
-    NSMutableSet *resultSet = [[NSMutableSet alloc] initWithCapacity:maxCount];
+    NSInteger maxCount = array1.count + predefineds.count + pkgSearchs.count;
+    NSMutableSet *resultSet = [[NSMutableSet alloc] initWithCapacity:(NSUInteger)maxCount];
     [resultSet addObjectsFromArray:array1];
     [resultSet addObjectsFromArray:predefineds];
     [resultSet addObjectsFromArray:pkgSearchs];
@@ -1071,16 +1338,11 @@
     // 特殊处理(目前是VMware有虚拟机文件需要删除)
     [resultSet addObjectsFromArray:[self searchCustomPath]];
 
-    // 因为数据来自于 array1, array2, array3. 数据需要合并
     [self removeSubPathIfExist:resultSet];
 
-
-//    [resultArray addObjectsFromArray:array2];
     NSMutableArray<LMFileItem *> *filePaths = [NSMutableArray array];
     NSArray<LMFileItem *> *resultItem = [self genFileItemArrayWithPaths:resultSet.allObjects withType:LMFileTypeOther];
     [filePaths addObjectsFromArray:resultItem];
-
-
 
     // other类型默认是不勾选的，但从预定义扫描得到的item将其默认勾选。
     for (LMFileItem *item in filePaths) {
@@ -1095,17 +1357,13 @@
     return group;
 }
 
-- (NSArray *)searchCustomPath
-{
+- (NSArray *)searchCustomPath {
     if (_bundleID && [_bundleID isEqualToString:@"com.vmware.fusion"]) {
-        // ~/Virtual Machines.localized/目录下的.vmwarevm虚拟机文件需要展示是否删除
-        // 收集此目录下的虚拟机path
         NSString *directory = [@"~/" stringByExpandingTildeInPath];
         NSString *searchPath = [NSString stringWithFormat:@"%@%@", directory, @"/Virtual Machines.localized/"];
         NSFileManager *fileManager = [NSFileManager defaultManager];
         NSError *error = nil;
         NSArray *filePaths = [fileManager contentsOfDirectoryAtPath:searchPath error:&error];
-        // 筛选虚拟机文件
         if (!filePaths || filePaths.count == 0) {
             return nil;
         }
@@ -1121,25 +1379,17 @@
         return [vmPaths copy];
     }
     if (_bundleID && [_bundleID isEqualToString:@"com.google.android.studio"]) {
-        // 策略:
-        // 1:查找recentProjects.xml的所有文件出来（AS各个版本此文件位置可能不同）
-        // 2:解析每个recentProjects.xml文件的recentPaths，去除汇总得到所有用户工程目录
-        // 3:搜索展示用户工程目录
         return [self findAndroidStudioRecentProjectsXMLFilePaths];
-
     }
     return nil;
 }
 
-// 查找AS所有的recentProjects.xml文件
-- (NSArray<NSString *> *)findAndroidStudioRecentProjectsXMLFilePaths
-{
+- (NSArray<NSString *> *)findAndroidStudioRecentProjectsXMLFilePaths {
     NSArray *searchDirectorys = @[
             [@"~/Library/Application Support/Google" stringByExpandingTildeInPath],
             [@"~/Library/Preferences" stringByExpandingTildeInPath]
     ];
 
-    // 构造搜索路径
     NSFileManager *fileManager = [NSFileManager defaultManager];
     NSMutableArray *resultPaths = [NSMutableArray array];
     for (NSString *directory in searchDirectorys) {
@@ -1160,7 +1410,6 @@
         }
     }
 
-    // 查找所有存在的目标文件
     if (resultPaths.count > 0) {
         NSMutableSet *recentPathSet = [NSMutableSet set];
         for (NSString *recentXMLPath in resultPaths) {
@@ -1170,121 +1419,43 @@
         return [recentPathSet allObjects];
     }
     return nil;
-
 }
 
-- (NSArray<NSString *> *)findAndroidStudioRecentProjectsPathsFromXMLFile:(NSString *)xmlFilePath
-{
+- (NSArray<NSString *> *)findAndroidStudioRecentProjectsPathsFromXMLFile:(NSString *)xmlFilePath {
     LMASRecentProjectsXMLParse *parse = [LMASRecentProjectsXMLParse new];
     return [parse parseXMLWithPath:xmlFilePath];
 }
 
 
-// 一个路径集合中存在多个路径, 如果路径之间存在 包含关系.则移子路径.防止大小统计重复.
-// 比如 brew 配置规则:  ~/Library/Android,  ~/Library/Android/sdk
+// 修复：严格按目录父子层级去重（isParentPath:），避免 containsString 误删同级前缀路径（如 LibTV 误删 LibTV-dev）
 - (void)removeSubPathIfExist:(NSMutableSet *)resultSet {
-
     NSMutableArray *needRemoveArray = [[NSMutableArray alloc] init];
     for (NSString *outerItem in resultSet) {
-
-        BOOL needRemove = false;
+        BOOL needRemove = NO;
         for (NSString *innerItem in resultSet) {
             if ([innerItem isEqualToString:outerItem]) {
                 continue;
             }
-
-            // 路径是越长的,越具体,越在文件树的底部.
-            if ([outerItem containsString:innerItem]) {
-                needRemove = true;
+            if ([innerItem isParentPath:outerItem]) {
+                needRemove = YES;
                 break;
             }
         }
-
         if (needRemove) {
             [needRemoveArray addObject:outerItem];
         }
     }
 
     if (needRemoveArray.count > 0) {
-        NSLog(@"%s, needRemoveArray is %@", __FUNCTION__, needRemoveArray);
         for (NSString *needRemoveItem in needRemoveArray) {
             [resultSet removeObject:needRemoveItem];
         }
     }
 }
 
-////特殊搜索(还不知道名字的项目)
-//- (LMFileGroup *)searchSpecial
-//{
-//    NSDictionary *pluginRelativeInfo = @{@"com.google.Chrome":
-//                                             @{@(McSoftwareFileUnname):@[@"~/Library/Google/GoogleSoftwareUpdate",@"~/Library/Google/Google Chrome Brand.plist"]},
-//                                         @"com.qihoo.mac360safe":
-//                                             @{@(McSoftwareFileDaemon): @[@"/Library/LaunchDaemons/com.qihoo.360safe.daemon.plist"]}
-//                                         };
-//
-//    NSDictionary *specialInfo = [pluginRelativeInfo objectForKey:soft.bundleID];
-//    for (id type in specialInfo)
-//    {
-//        NSArray *specialItems = [specialInfo objectForKey:type];
-//        if (!specialItems || specialItems.count == 0)
-//            continue;
-//
-//        //找到对应的容器
-//        NSMutableArray *typeArray = [pathInfo objectForKey:type];
-//        if (!typeArray)
-//        {
-//            typeArray = [[NSMutableArray alloc] init];
-//            [pathInfo setObject:typeArray forKey:type];
-//        }
-//
-//        //加入有效的路径
-//        for (NSString *onePath in specialItems)
-//        {
-//            NSString *realPath = [onePath stringByExpandingTildeInPath];
-//            if ([[NSFileManager defaultManager] fileExistsAtPath:realPath])
-//                [typeArray addObject:realPath];
-//        }
-//    }
-//}
-
-////检索插件(精确)
-//- (LMFileGroup *)searchPlugin
-//{
-//    NSDictionary *pluginRelativeInfo = @{@"com.qvod.QvodPlayer":
-//                                             @[@"com.qvod.qvodplayerplugin",@"com.qvod.qvodbrowserplugin"],
-//                                         @"com.google.Chrome":
-//                                             @[@"com.google.Keystone",@"com.google.Keystone.Agent"],
-//                                         @"com.magican.castle":
-//                                             @[@"com.magican.castle.monitor"]
-//                                         };
-//    NSArray *pluginBundleIDs = [pluginRelativeInfo objectForKey:self.bundleID];
-//    for (NSString *relativeBundleID in pluginBundleIDs)
-//    {
-//        NSString *pluginPath = [[NSWorkspace sharedWorkspace] absolutePathForAppBundleWithIdentifier:relativeBundleID];
-//        if (!pluginPath)
-//        {
-//            continue;
-//        }
-//        McSoftwareFileScanner *pluginUninstaller = [McSoftwareFileScanner scannerWithPath:pluginPath];
-//        [pluginUninstaller start];
-//        for (id key in pluginUninstaller.pathInfo)
-//        {
-//            NSMutableArray *mainTypeArray = [pathInfo objectForKey:key];
-//            NSMutableArray *pluginTypeArray = [pluginUninstaller.pathInfo objectForKey:key];
-//            if (!mainTypeArray)
-//            {
-//                [pathInfo setObject:pluginTypeArray forKey:key];
-//            }else
-//            {
-//                [mainTypeArray addObjectsFromArray:pluginTypeArray];
-//            }
-//        }
-//
-//    }
-//}
 - (NSMutableArray<LMFileItem *> *)removeDupInArray:(NSArray<LMFileItem *> *)array {
     NSMutableArray<LMFileItem *> *removeDupArray = [NSMutableArray array];
-    for (int i = 0; i < [array count]; i++) {
+    for (NSUInteger i = 0; i < [array count]; i++) {
         LMFileItem *item = array[i];
         BOOL skip = NO;
         for (NSUInteger j = 0; j < [removeDupArray count]; j++) {
@@ -1317,10 +1488,8 @@
     return [itemArray copy];
 }
 
-//简单 merge: (还未扫描残留), 需要全量扫描.
+// 简单 merge: (还未扫描残留), 需要全量扫描.
 - (void)simpleMerge:(LMLocalApp *)mergedApp {
-    // 如果两个都没打开过，用版本号高的那个
-    // 如果有被打开过，用最近打开过的那个
     BOOL replaceUsingApp = NO;
     if (!self.lastUsedDate && !mergedApp.lastUsedDate) {
         if ([self compareVersion:self.version to:mergedApp.version] == NSOrderedAscending) {
@@ -1336,34 +1505,38 @@
 
     LMLocalApp *otherApp;
     if (replaceUsingApp) {
-        otherApp = [self copy]; //把自己作为子项
+        otherApp = [self copy];
         _appName = mergedApp.appName;
         _showName = mergedApp.showName;
         _executableName = mergedApp.executableName;
         _version = mergedApp.version;
         _bundlePath = mergedApp.bundlePath;
+        _infoDict = nil;
         _lastUsedDate = [[LMDateWrapper alloc] initWithDate:mergedApp.lastUsedDate];
     } else {
         otherApp = mergedApp;
     }
 
-    if (!self->_otherSameBundleApps) {
-        _otherSameBundleApps = [[NSMutableArray alloc] init];
+    @synchronized (self) {
+        if (!self->_otherSameBundleApps) {
+            _otherSameBundleApps = [[NSMutableArray alloc] init];
+        }
+        [_otherSameBundleApps addObject:otherApp];
     }
-    [_otherSameBundleApps addObject:otherApp];
-
 }
 
-//增量 merge: merge 的两个 app,有一个没有扫描完毕. 需要重新扫描这个 app
+// 增量 merge: merge 的两个 app,有一个没有扫描完毕. 需要重新扫描这个 app
 - (void)resetScanStateMerge:(LMLocalApp *)app {
     NSLog(@"%s : app1 path:%@, app2 path :%@ ", __FUNCTION__, self.bundlePath, app.bundlePath);
     self.isScanComplete = NO;
     app.isScanComplete = NO;
     [self simpleMerge:app];
-    _fileItemGroup = nil;
+    @synchronized (self) {
+        _fileItemGroup = nil;
+    }
 }
 
-// merge 的两个 app 都扫描结束了(原则上不存在这种情况)
+// merge 的两个 app 都扫描结束了
 - (void)bothScanCompleteMerge:(LMLocalApp *)app {
     NSLog(@"%s : app1 path:%@, app2 path :%@ ", __FUNCTION__, self.bundlePath, app.bundlePath);
 
@@ -1376,7 +1549,7 @@
 
 
 - (NSComparisonResult)compareVersion:(NSString *)version1 to:(NSString *)version2 {
-    NSString *version1_highest = [version1 componentsSeparatedByString:@"."][0];//取最高位比较
+    NSString *version1_highest = [version1 componentsSeparatedByString:@"."][0];
     NSString *version2_highest = [version2 componentsSeparatedByString:@"."][0];
     NSInteger v1 = [version1_highest integerValue];
     NSInteger v2 = [version2_highest integerValue];
@@ -1390,27 +1563,22 @@
 }
 
 
-#pragma mark --
+#pragma mark - Helpers & Matching Engine
 
-
-//判断是否已经存在该目录(包括逻辑上层次包含)
+// 判断是否已经存在该目录(包括逻辑上层次包含)
 static BOOL filepathExistsAtGroup(LMFileItem *fileItem, LMFileGroup *group) {
     NSArray<LMFileItem *> *items = group.filePaths;
-    //直接判断是否有路径相同
     if ([group containsPath:fileItem.path]) {
         return YES;
     }
 
-    //然后判断路径是否有层次关系(倒序遍历，因为可能会中途删除元素)
     for (int idx = (int) [items count] - 1; idx >= 0; idx--) {
         LMFileItem *currentItem = [items objectAtIndex:idx];
 
-        //如果filePath是已经存在路径的子路径
         if ([currentItem.path isParentPath:fileItem.path]) {
             return YES;
         }
 
-        //如果filePath是某文件的父路径，刚删除该文件，保留filePath
         if ([fileItem.path isParentPath:currentItem.path]) {
             [group removeItemAtIndex:idx];
         }
@@ -1418,36 +1586,83 @@ static BOOL filepathExistsAtGroup(LMFileItem *fileItem, LMFileGroup *group) {
     return NO;
 }
 
-// 通过分析plist过虑用户的沙盒文件。
-// 匹配规则：plist的SandboxProfileDataValidationInfo/SandboxProfileDataValidationParametersKey/application_dyld_paths或
-// SandboxProfileDataValidationInfo/SandboxProfileDataValidationParametersKey/application_bundle 是以bundlePath开头的
+// 通过分析容器元数据 plist 检索用户沙盒目录（同时兼容 macOS 11+ .com.apple.containermanagerd.metadata.plist 与旧版 Container.plist）
 - (NSMutableArray *)containerFromPlist {
     NSMutableArray *result = [[NSMutableArray alloc] init];
     NSFileManager *fileManager = [NSFileManager defaultManager];
     NSString *containerPath = [@"~/Library/Containers" stringByExpandingTildeInPath];
     NSArray *subPaths = [fileManager contentsOfDirectoryAtPath:containerPath error:NULL];
+
+    NSMutableSet<NSString *> *allBundlePaths = [NSMutableSet set];
+    NSMutableSet<NSString *> *allBundleIDs = [NSMutableSet set];
+    for (LMLocalApp *app in [self allAppsIncludingMerged]) {
+        if (app.bundlePath.length > 0) {
+            [allBundlePaths addObject:app.bundlePath];
+        }
+        if (app.bundleID.length > 0) {
+            [allBundleIDs addObject:app.bundleID.lowercaseString];
+        }
+    }
+
     for (NSString *subPath in subPaths) {
         @autoreleasepool {
-            NSString *plistPath = [subPath stringByAppendingPathComponent:@"Container.plist"];
-            plistPath = [containerPath stringByAppendingPathComponent:plistPath];
-            NSDictionary *plistDict = [NSDictionary dictionaryWithContentsOfFile:plistPath];
-            NSDictionary *info = plistDict[@"SandboxProfileDataValidationInfo"];
-            NSDictionary *params = info[@"SandboxProfileDataValidationParametersKey"];
+            NSString *containerDir = [containerPath stringByAppendingPathComponent:subPath];
+            BOOL matched = NO;
 
-
-            NSString *dyldPath = params[@"application_dyld_paths"];
-            NSString *bundlePath = params[@"application_bundle"];
-            NSRange range = [dyldPath rangeOfString:self.bundlePath];
-            NSRange rangeBundle = [bundlePath rangeOfString:self.bundlePath];
-
-            // 如果是自己，忽略。因为上文已经通过匹配目录名匹配到。
-            if ([bundlePath isEqualToString:self.bundlePath]) {
-                continue;
+            // 1. macOS 11+ 容器元数据：.com.apple.containermanagerd.metadata.plist
+            NSString *modernPlistPath = [containerDir stringByAppendingPathComponent:@".com.apple.containermanagerd.metadata.plist"];
+            NSDictionary *modernDict = [NSDictionary dictionaryWithContentsOfFile:modernPlistPath];
+            if ([modernDict isKindOfClass:[NSDictionary class]]) {
+                id mcmId = modernDict[@"MCMMetadataIdentifier"];
+                if ([mcmId isKindOfClass:[NSString class]]) {
+                    NSString *lowerMcmId = [((NSString *)mcmId) lowercaseString];
+                    for (NSString *bid in allBundleIDs) {
+                        if ([lowerMcmId isEqualToString:bid]
+                            || ([bid containsString:@"."] && [lowerMcmId hasPrefix:[bid stringByAppendingString:@"."]])) {
+                            matched = YES;
+                            break;
+                        }
+                    }
+                }
             }
 
-            if ((range.location == 0 && range.length > 0) || (rangeBundle.location == 0 && range.length > 0)) {
-                [result addObject:[plistPath stringByDeletingLastPathComponent]];
-                //            NSLog(@"more %@, path:%@", soft.appName, [plistPath stringByDeletingLastPathComponent]);
+            // 2. 旧版 Container.plist 兜底（修复 rangeBundle.length 误判并兼容所有合并子包路径）
+            if (!matched) {
+                NSString *plistPath = [containerDir stringByAppendingPathComponent:@"Container.plist"];
+                NSDictionary *plistDict = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+                NSDictionary *info = [plistDict[@"SandboxProfileDataValidationInfo"] isKindOfClass:[NSDictionary class]] ? plistDict[@"SandboxProfileDataValidationInfo"] : nil;
+                NSDictionary *params = [info[@"SandboxProfileDataValidationParametersKey"] isKindOfClass:[NSDictionary class]] ? info[@"SandboxProfileDataValidationParametersKey"] : nil;
+
+                if (params) {
+                    id rawDyldPath = params[@"application_dyld_paths"];
+                    NSString *bundlePathVal = [params[@"application_bundle"] isKindOfClass:[NSString class]] ? params[@"application_bundle"] : nil;
+
+                    for (NSString *targetBundlePath in allBundlePaths) {
+                        if (bundlePathVal.length > 0 && ([bundlePathVal isEqualToString:targetBundlePath] || [targetBundlePath isParentPath:bundlePathVal])) {
+                            matched = YES;
+                            break;
+                        }
+                        if ([rawDyldPath isKindOfClass:[NSString class]]) {
+                            NSString *dyldStr = (NSString *)rawDyldPath;
+                            if ([dyldStr hasPrefix:targetBundlePath]) {
+                                matched = YES;
+                                break;
+                            }
+                        } else if ([rawDyldPath isKindOfClass:[NSArray class]]) {
+                            for (id entry in (NSArray *)rawDyldPath) {
+                                if ([entry isKindOfClass:[NSString class]] && [((NSString *)entry) hasPrefix:targetBundlePath]) {
+                                    matched = YES;
+                                    break;
+                                }
+                            }
+                            if (matched) break;
+                        }
+                    }
+                }
+            }
+
+            if (matched) {
+                [result addObject:containerDir];
             }
         }
     }
@@ -1462,14 +1677,13 @@ enum {
 };
 
 
--(NSString *)getMatchedNameFromXMLWithFileGroup: (LMFileGroup *)group{
+- (NSString *)getMatchedNameFromXMLWithFileGroup:(LMFileGroup *)group {
     LMUninstallXMLParseManager *mananger = [LMUninstallXMLParseManager sharedManager];
     for (LMUninstallItem *item in mananger.uninstallItems) {
-        if([item.bundleId isEqualToString:self.bundleID]){
+        if ([item.bundleId isEqualToString:self.bundleID]) {
             switch (group.fileType) {
                 case LMFileTypeSupport:
                     return item.applicationSupportName;
-                    break;
                 case LMFileTypeSandbox:
                     return item.containerName;
                 case LMFileTypeCache:
@@ -1486,12 +1700,255 @@ enum {
                     return item.launchServiceName;
                 default:
                     return @"";
-                    break;
             }
         }
-       
     }
     return @"";
+}
+
+- (NSArray<LMLocalApp *> *)allAppsIncludingMerged {
+    NSMutableArray<LMLocalApp *> *apps = [NSMutableArray arrayWithObject:self];
+    NSArray<LMLocalApp *> *others = self.otherSameBundleApps;
+    if (others.count > 0) {
+        [apps addObjectsFromArray:others];
+    }
+    return apps;
+}
+
++ (NSSet<NSString *> *)genericNameStopWords {
+    static NSSet<NSString *> *stopWords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        stopWords = [NSSet setWithArray:@[
+            @"app", @"application", @"applications", @"helper", @"client", @"electron",
+            @"electronhelper", @"mac", @"macos", @"osx", @"darwin", @"desktop", @"main",
+            @"bin", @"exec", @"launcher", @"installer", @"uninstaller", @"updater",
+            @"service", @"daemon", @"agent", @"plugin", @"plugins", @"extension",
+            @"framework", @"library", @"system", @"apple", @"com", @"org", @"net",
+            @"io", @"dev", @"pro", @"lite", @"beta", @"alpha", @"test", @"demo",
+            @"default", @"shared", @"common", @"data", @"cache", @"caches", @"logs",
+            @"log", @"temp", @"tmp", @"config", @"settings", @"preferences", @"support",
+            @"webkit", @"cookies", @"containers", @"sandbox", @"resources", @"contents",
+            @"info", @"index", @"start", @"run", @"java", @"python", @"node", @"ruby",
+            @"perl", @"shell", @"bash", @"zsh", @"sh", @"wrapper", @"runtime", @"gui", @"cli"
+        ]];
+    });
+    return stopWords;
+}
+
++ (NSSet<NSString *> *)genericCompanyStopWords {
+    static NSSet<NSString *> *companyStopWords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        companyStopWords = [NSSet setWithArray:@[
+            @"apple", @"com", @"org", @"net", @"io", @"co", @"app", @"mac", @"dev",
+            @"github", @"gitlab", @"electron", @"tauri", @"flutter", @"unity3d",
+            @"company", @"example", @"my", @"local", @"localhost", @"unknown",
+            @"default", @"test", @"personal", @"user", @"client", @"desktop"
+        ]];
+    });
+    return companyStopWords;
+}
+
+static BOOL containsNonASCIIChar(NSString *str) {
+    for (NSUInteger i = 0; i < str.length; i++) {
+        if ([str characterAtIndex:i] > 0x7F) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)addCandidateName:(nullable NSString *)rawName
+                toNames:(NSMutableSet<NSString *> *)outNames
+           toShortNames:(NSMutableSet<NSString *> *)outShortNames {
+    if (![rawName isKindOfClass:[NSString class]] || rawName.length == 0) {
+        return;
+    }
+    NSString *norm = [[rawName stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
+    if (norm.length < 2) {
+        return;
+    }
+    if ([[LMLocalApp genericNameStopWords] containsObject:norm]) {
+        return;
+    }
+    if (norm.length >= 3 || containsNonASCIIChar(norm)) {
+        [outNames addObject:norm];
+    } else {
+        // 2 字符 ASCII 名称（如 qq）仅做严格匹配，防止前缀误伤
+        [outShortNames addObject:norm];
+    }
+}
+
+- (void)collectMatchTokensForGroup:(LMFileGroup *)group
+                          outNames:(NSMutableSet<NSString *> *)outNames
+                     outShortNames:(NSMutableSet<NSString *> *)outShortNames
+                      outBundleIDs:(NSMutableSet<NSString *> *)outBundleIDs
+                   outCompanyNames:(NSMutableSet<NSString *> *)outCompanyNames
+                    outBundlePaths:(NSMutableSet<NSString *> *)outBundlePaths {
+    NSSet<NSString *> *companyStopWords = [LMLocalApp genericCompanyStopWords];
+    NSSet<NSString *> *tldTokens = [NSSet setWithArray:@[@"com", @"co", @"org", @"net", @"cn", @"io", @"gov", @"edu"]];
+
+    for (LMLocalApp *app in [self allAppsIncludingMerged]) {
+        if (app.bundlePath.length > 0) {
+            [outBundlePaths addObject:app.bundlePath];
+            NSString *diskName = [[app.bundlePath lastPathComponent] stringByDeletingPathExtension];
+            [self addCandidateName:diskName toNames:outNames toShortNames:outShortNames];
+        }
+
+        [self addCandidateName:app.appName toNames:outNames toShortNames:outShortNames];
+        [self addCandidateName:app.showName toNames:outNames toShortNames:outShortNames];
+        [self addCandidateName:app.executableName toNames:outNames toShortNames:outShortNames];
+
+        // 补充读取未本地化的 CFBundleDisplayName
+        id rawDisplayName = app.infoDict[@"CFBundleDisplayName"];
+        if ([rawDisplayName isKindOfClass:[NSString class]]) {
+            [self addCandidateName:(NSString *)rawDisplayName toNames:outNames toShortNames:outShortNames];
+        }
+
+        if (app.bundleID.length > 0) {
+            NSString *normBid = [[app.bundleID stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
+            if (normBid.length > 0) {
+                [outBundleIDs addObject:normBid];
+            }
+
+            NSArray<NSString *> *bundleComponents = [normBid componentsSeparatedByString:@"."];
+            // 补充 BundleID 末段作为候选名（例如 com.xxx.libtv-desktop -> libtv-desktop）
+            if (bundleComponents.count >= 2) {
+                NSString *lastSegment = [bundleComponents lastObject];
+                if (lastSegment.length >= 3) {
+                    [self addCandidateName:lastSegment toNames:outNames toShortNames:outShortNames];
+                }
+            }
+
+            // 放宽公司名提取条件至 >= 3 段（兼容 com.google.android.studio、cn.com.company.app 等）
+            if (bundleComponents.count >= 3) {
+                NSString *candidateCompany = bundleComponents[1];
+                if (bundleComponents.count >= 4 && [tldTokens containsObject:candidateCompany]) {
+                    candidateCompany = bundleComponents[2];
+                }
+                if (candidateCompany.length >= 3 && ![companyStopWords containsObject:candidateCompany]) {
+                    [outCompanyNames addObject:candidateCompany];
+                }
+            }
+            if ([app.bundleID isEqualToString:@"com.jetbrains.apps.activator"]) {
+                [outCompanyNames addObject:@"jetbrains"];
+            }
+        }
+    }
+
+    NSString *matchedNameFromXML = [self getMatchedNameFromXMLWithFileGroup:group];
+    if (matchedNameFromXML.length > 0) {
+        [self addCandidateName:matchedNameFromXML toNames:outNames toShortNames:outShortNames];
+    }
+}
+
+- (nullable NSRegularExpression *)compileRegexPattern:(NSString *)pattern {
+    if (pattern.length == 0) {
+        return nil;
+    }
+    NSError *error = nil;
+    NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:pattern
+                                                                           options:NSRegularExpressionCaseInsensitive
+                                                                             error:&error];
+    if (error) {
+        NSLog(@"%s regex compile error for pattern %@: %@", __FUNCTION__, pattern, error);
+        return nil;
+    }
+    return regex;
+}
+
+- (BOOL)regex:(nullable NSRegularExpression *)regex matchesString:(NSString *)target {
+    if (!regex || target.length == 0) {
+        return NO;
+    }
+    NSRange range = [regex rangeOfFirstMatchInString:target options:0 range:NSMakeRange(0, target.length)];
+    return range.location == 0 && range.length == target.length;
+}
+
+- (NSString *)safeNameSuffixRegex {
+    // 允许：精确匹配、任意点后缀（.plist/.ShipIt 等）、常见 Electron/macOS 衍生后缀（-updater/_cache/-helper 等）、副本编号 (1)
+    // 同时避免把 "VS Code" 误匹配为 "VS Code - Insiders" 或 "WeChat" 误匹配为 "WeChat-Work"
+    return @"(\\..*|([._-](updater|autoupdate|auto-update|squirrel|shipit|helper|cache|caches|log|logs|crash|crashpad|data|storage|service|daemon|agent|renderer|gpu|plugin|plugins|worker|sync|backup|temp|tmp|config|settings|prefs|preferences|state|db|notifications|launcher|installer|uninstaller|monitor|tray|menubar|widget|extension|cli|ipc|socket|lock|pid)([._-].*)?)|(\\([0-9]+\\)))?";
+}
+
+- (nullable NSRegularExpression *)buildNameRegexWithTokens:(NSSet<NSString *> *)tokens suffixRegex:(nullable NSString *)suffixRegex {
+    if (tokens.count == 0) {
+        return nil;
+    }
+    NSMutableArray<NSString *> *escaped = [NSMutableArray arrayWithCapacity:tokens.count];
+    for (NSString *t in tokens) {
+        if (t.length > 0) {
+            [escaped addObject:[NSString stringWithFormat:@"(%@)", regexEscape(t)]];
+        }
+    }
+    if (escaped.count == 0) {
+        return nil;
+    }
+    NSString *joined = [escaped componentsJoinedByString:@"|"];
+    NSString *footer = (suffixRegex.length > 0) ? suffixRegex : [self safeNameSuffixRegex];
+    NSString *pattern = [NSString stringWithFormat:@"^(%@)%@$", joined, footer];
+    return [self compileRegexPattern:pattern];
+}
+
+- (nullable NSRegularExpression *)buildShortNameRegexWithTokens:(NSSet<NSString *> *)tokens suffixRegex:(nullable NSString *)suffixRegex {
+    if (tokens.count == 0) {
+        return nil;
+    }
+    NSMutableArray<NSString *> *escaped = [NSMutableArray arrayWithCapacity:tokens.count];
+    for (NSString *t in tokens) {
+        if (t.length > 0) {
+            [escaped addObject:[NSString stringWithFormat:@"(%@)", regexEscape(t)]];
+        }
+    }
+    if (escaped.count == 0) {
+        return nil;
+    }
+    NSString *joined = [escaped componentsJoinedByString:@"|"];
+    NSString *footer = (suffixRegex.length > 0) ? suffixRegex : @"(\\.(plist|log|db|sqlite|binarycookies|savedstate|sfl[0-9]*|app|crash|ips|diag))?";
+    NSString *pattern = [NSString stringWithFormat:@"^(%@)%@$", joined, footer];
+    return [self compileRegexPattern:pattern];
+}
+
+- (nullable NSRegularExpression *)buildBundleIDRegexWithBundleIDs:(NSSet<NSString *> *)bundleIDs
+                                                       extraToken:(nullable NSString *)extraToken
+                                                      suffixRegex:(nullable NSString *)suffixRegex {
+    NSMutableArray<NSString *> *normalParts = [NSMutableArray array];
+    NSMutableArray<NSString *> *shortParts = [NSMutableArray array];
+
+    NSMutableSet<NSString *> *allTokens = [bundleIDs mutableCopy];
+    if (extraToken.length > 0) {
+        [allTokens addObject:extraToken];
+    }
+
+    for (NSString *bid in allTokens) {
+        if (bid.length == 0) continue;
+        // 历史安全守卫（FinalShell bundleId = "st"）：无点号且长度 < 4 的 ID 禁止宽松通配
+        if (![bid containsString:@"."] && bid.length < 4) {
+            [shortParts addObject:[NSString stringWithFormat:@"(%@)", regexEscape(bid)]];
+        } else {
+            [normalParts addObject:[NSString stringWithFormat:@"(%@)", regexEscape(bid)]];
+        }
+    }
+
+    NSMutableArray<NSString *> *branches = [NSMutableArray array];
+    if (normalParts.count > 0) {
+        NSString *joined = [normalParts componentsJoinedByString:@"|"];
+        // 支持多段前缀（如 TeamID.group.<bundleID>）及点/连字符/下划线后缀（如 .ShipIt、-updater、_cache）
+        NSString *footer = (suffixRegex.length > 0) ? suffixRegex : @"([._-].*)?";
+        [branches addObject:[NSString stringWithFormat:@"(([a-z0-9_-]+\\.)*(%@)%@)", joined, footer]];
+    }
+    if (shortParts.count > 0) {
+        NSString *joined = [shortParts componentsJoinedByString:@"|"];
+        NSString *footer = (suffixRegex.length > 0) ? suffixRegex : @"(\\.(plist|savedstate|binarycookies|sfl[0-9]*))?";
+        [branches addObject:[NSString stringWithFormat:@"((%@)%@)", joined, footer]];
+    }
+
+    if (branches.count == 0) {
+        return nil;
+    }
+    NSString *pattern = [NSString stringWithFormat:@"^(%@)$", [branches componentsJoinedByString:@"|"]];
+    return [self compileRegexPattern:pattern];
 }
 
 /*
@@ -1501,127 +1958,109 @@ enum {
  所有匹配对大小写,空白均不敏感
  fileGroup: 通过判断文件类型获取XML中匹配的名称
  */
-- (NSMutableArray *)searchFiles:(NSArray *)paths options:(int)options suffixRegex:(NSString *)suffixRegex fileGroup: (LMFileGroup *)group{
+- (NSMutableArray *)searchFiles:(NSArray *)paths options:(int)options suffixRegex:(NSString *)suffixRegex fileGroup:(LMFileGroup *)group {
 #ifdef DebugAppUninstallScanBySerial
     NSLog(@"%s paths:%@, option:%d, regex:%@", __FUNCTION__, paths, options, suffixRegex);
 #endif
     NSMutableArray *resultArray = [[NSMutableArray alloc] init];
     NSFileManager *fileManager = [NSFileManager defaultManager];
 
-    NSString *showName = [[self.showName stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
-    NSString *bundleName = [[self.appName stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
-//    if([self.showName containsString:@"MacBooster"]){
-//        NSLog(@"");
-//    }
-//    NSLog(@"bundleName : %@",bundleName);
-    NSString *executableName = [[self.executableName stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
-    NSString *matchBundle = [[self.bundleID stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
+    NSMutableSet<NSString *> *candidateNames = [NSMutableSet set];
+    NSMutableSet<NSString *> *candidateShortNames = [NSMutableSet set];
+    NSMutableSet<NSString *> *candidateBundleIDs = [NSMutableSet set];
+    NSMutableSet<NSString *> *candidateCompanyNames = [NSMutableSet set];
+    NSMutableSet<NSString *> *candidateBundlePaths = [NSMutableSet set];
+    [self collectMatchTokensForGroup:group
+                            outNames:candidateNames
+                       outShortNames:candidateShortNames
+                        outBundleIDs:candidateBundleIDs
+                     outCompanyNames:candidateCompanyNames
+                      outBundlePaths:candidateBundlePaths];
 
     NSString *matchedNameFromXML = [self getMatchedNameFromXMLWithFileGroup:group];
     matchedNameFromXML = [[matchedNameFromXML stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
-    //匹配软件名称的正则表达式
-    NSString *nameRegex = nil;
-//    if (!executableName || [bundleName isEqualToString:executableName]) {
-//        //(\\..*){0,}表示匹配XXX或XXX.*两种形式
-//        nameRegex = [NSString stringWithFormat:@"\\b(%@)%@(\\..*){0,}\\b", regexEscape(bundleName), suffixRegex ? suffixRegex : @""];
-//    } else
 
-    NSString *footerRegex = @"";
-    if ([suffixRegex isKindOfClass:NSString.class] && suffixRegex.length > 0) {
-        footerRegex = suffixRegex;
-    } else {
-        footerRegex = @"(\\..*){0,}\\b";
-    }
-    {
-        if ([matchedNameFromXML isKindOfClass:NSString.class] && matchedNameFromXML.length > 0) {
-            nameRegex = [NSString stringWithFormat:@"\\b((%@)|(%@)|(%@)|(%@))%@",regexEscape(matchedNameFromXML), regexEscape(bundleName), regexEscape(executableName),regexEscape(showName), footerRegex];
-        } else {
-            nameRegex = [NSString stringWithFormat:@"\\b((%@)|(%@)|(%@))%@", regexEscape(bundleName), regexEscape(executableName),regexEscape(showName), footerRegex];
-        }
-        
-    }
-    NSPredicate *namePred = [NSPredicate predicateWithFormat:@"SELF MATCHES %@", nameRegex];
+    NSRegularExpression *nameRegex = (options & kMcSearchByName) ? [self buildNameRegexWithTokens:candidateNames suffixRegex:suffixRegex] : nil;
+    NSRegularExpression *shortNameRegex = (options & kMcSearchByName) ? [self buildShortNameRegexWithTokens:candidateShortNames suffixRegex:suffixRegex] : nil;
+    NSRegularExpression *bundleIDRegex = (options & kMcSearchByBundleID) ? [self buildBundleIDRegexWithBundleIDs:candidateBundleIDs extraToken:matchedNameFromXML suffixRegex:suffixRegex] : nil;
 
-    //匹配bundleID的正则表达式
-    NSString *bundleIDRegex = @"";
-    if((options & kMcSearchByBundleID) && ([matchedNameFromXML isKindOfClass:NSString.class] && matchedNameFromXML.length > 0)){
-        bundleIDRegex = [NSString stringWithFormat:@"\\b(\\w+\\.)?((%@)|(%@))%@", regexEscape(matchBundle),regexEscape(matchedNameFromXML), footerRegex];
-    }else{
-        bundleIDRegex = [NSString stringWithFormat:@"\\b(\\w+\\.)?(%@)%@", regexEscape(matchBundle), footerRegex];
-    }
-    NSPredicate *bundleIDPred = [NSPredicate predicateWithFormat:@"SELF MATCHES %@", bundleIDRegex];
-
-    //对BundleID有三段的获取到公司名称
-    NSString *companyName = nil;
-    NSArray *bundleComponents = [self.bundleID componentsSeparatedByString:@"."];
-    if (bundleComponents.count == 3) {
-        companyName = bundleComponents[1];
-        companyName = [[companyName stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
-    }
-    if ([self.bundleID isEqualToString:@"com.jetbrains.apps.activator"]) {
-        companyName = @"jetbrains";
-    }
-    
-    if(group.fileType == LMFileTypeSupport){
-        //MacBooster在support下有两个文件夹：MacBoosterMini 和MacBoosterAB，先做特殊处理，直接添加MacBoosterAB文件夹
-        if([self.appName containsString:@"MacBooster"]){
+    if (group.fileType == LMFileTypeSupport) {
+        // MacBooster在support下有两个文件夹：MacBoosterMini 和MacBoosterAB
+        if ([self.appName containsString:@"MacBooster"]) {
             NSString *path = [[@"~/Library/Application Support" stringByExpandingTildeInPath] stringByAppendingPathComponent:@"MacBoosterAB"];
-            BOOL isExist = [[NSFileManager defaultManager] fileExistsAtPath:path];
-            if(isExist){
+            if ([fileManager fileExistsAtPath:path]) {
                 [resultArray addObject:path];
             }
         }
     }
 
+    NSString *userLibraryPath = [@"~/Library" stringByExpandingTildeInPath];
+    NSSet<NSString *> *protectedLibraryDirs = [LMSearchPath protectedLibrarySubdirNames];
+    BOOL selfIsAppleApp = [self.bundleID.lowercaseString hasPrefix:@"com.apple."];
+    BOOL selfIsCleanerApp = [self.bundleID.lowercaseString hasPrefix:@"com.cleaner."];
+
     for (NSString *namePath in paths) {
         NSArray *subNames = [fileManager contentsOfDirectoryAtPath:namePath error:NULL];
+        BOOL isLibraryRoot = ([namePath isEqualToString:@"/Library"] || [namePath isEqualToString:userLibraryPath]);
+
         for (NSString *subName in subNames) {
-            
-//            if([showName containsString:@"microsoftedge"] && [subName isEqualToString:@"Microsoft Edge Canary"]){
-//                NSLog(@"");
-//            }
+            NSString *matchSubName = [[subName stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
+            if (matchSubName.length == 0) {
+                continue;
+            }
+
+            // 安全守卫：扫描 /Library 与 ~/Library 根目录时绝不匹配系统保留子目录
+            if (isLibraryRoot && [protectedLibraryDirs containsObject:matchSubName]) {
+                continue;
+            }
+
+            // 安全守卫：不误匹配系统与自身残留文件
+            if (!selfIsAppleApp && [matchSubName hasPrefix:@"com.apple."]) {
+                continue;
+            }
+            if (!selfIsCleanerApp && [matchSubName hasPrefix:@"com.cleaner."]) {
+                continue;
+            }
 
             NSString *subPath = [namePath stringByAppendingPathComponent:subName];
-            NSString *matchSubName = [[subName stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
 
-            //匹配与名字相符的文件(尝试匹配两种文件名)
-            if ((options & kMcSearchByName) && [namePred evaluateWithObject:matchSubName]) {
+            // 1. 按名称匹配（包含所有合并子包名与安全衍生后缀）
+            if ((options & kMcSearchByName)
+                && ([self regex:nameRegex matchesString:matchSubName]
+                    || [self regex:shortNameRegex matchesString:matchSubName])) {
                 [resultArray addObject:subPath];
                 continue;
             }
 
-            //匹配与BunldeID相符的文件(尝试匹配是否去除后缀)
-            if ((options & kMcSearchByBundleID) && [bundleIDPred evaluateWithObject:matchSubName]) {
+            // 2. 按 BundleID 匹配
+            if ((options & kMcSearchByBundleID) && [self regex:bundleIDRegex matchesString:matchSubName]) {
                 [resultArray addObject:subPath];
                 continue;
             }
-            //和BundleId匹配，如果文件名中包含BundleID就匹配成功
-//            if(!self.bundleID){
-//                NSLog(@"%s, self.bundleID is null %@", __FUNCTION__, self.bundleID);
-//                NSLog(@"%s, self.appName : %@", __FUNCTION__, self.appName);
-//            }
-//            NSLog(@"%s, self.bundleID : %@", __FUNCTION__, self.bundleID);
-            
-            
-            // --bug=129758439 【cleaner 官网】【线上历史问题】FinalShell 通过cleaner卸载会删除本机所有后台服务
-            // containsString: bundle id 过于粗暴。FinalShell 的bundle id = st。导致所有的plist文件被匹配。
-            // 影响精确匹配
-//            if(self.bundleID && (options & kMcSearchByBundleID) && [subName containsString:self.bundleID]){
-//                [resultArray addObject:subPath];
-//                continue;
-//            }
 
-            //匹配公司名目录下面与产品名字或BunldeID相同的文件
-            if ((options & kMcSearchByCompany) && companyName && [matchSubName isEqualToString:companyName]) {
+            // 3. 按公司名子目录二级检索（兼容如 Microsoft/Edge 等去公司前缀子目录）
+            if ((options & kMcSearchByCompany) && [candidateCompanyNames containsObject:matchSubName]) {
+                NSMutableSet<NSString *> *strippedSubNames = [NSMutableSet set];
+                for (NSString *cand in candidateNames) {
+                    if ([cand hasPrefix:matchSubName] && cand.length > matchSubName.length) {
+                        NSString *remainder = [cand substringFromIndex:matchSubName.length];
+                        remainder = [remainder stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"._-"]];
+                        if (remainder.length >= 3 && ![[LMLocalApp genericNameStopWords] containsObject:remainder]) {
+                            [strippedSubNames addObject:remainder];
+                        }
+                    }
+                }
+                NSRegularExpression *strippedNameRegex = [self buildNameRegexWithTokens:strippedSubNames suffixRegex:suffixRegex];
+
                 NSArray *thirdSubs = [fileManager contentsOfDirectoryAtPath:subPath error:NULL];
                 for (NSString *thirdItem in thirdSubs) {
                     NSString *matchThirdName = [[thirdItem stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
-                    if ([namePred evaluateWithObject:matchThirdName] ||
-                            [bundleIDPred evaluateWithObject:matchThirdName]
-                            ) {
+                    if ([self regex:nameRegex matchesString:matchThirdName]
+                        || [self regex:shortNameRegex matchesString:matchThirdName]
+                        || [self regex:bundleIDRegex matchesString:matchThirdName]
+                        || [self regex:strippedNameRegex matchesString:matchThirdName]) {
                         NSString *thirdPath = [subPath stringByAppendingPathComponent:thirdItem];
                         [resultArray addObject:thirdPath];
-                        continue;
                     }
                 }
             }
@@ -1631,10 +2070,10 @@ enum {
     return resultArray;
 }
 
-//转义正则表达中的特殊字符
+// 转义正则表达中的特殊字符
 NS_INLINE NSString *regexEscape(NSString *string) {
     if (string.length == 0) {
-        return string;
+        return @"";
     }
 
     NSMutableString *result = [string mutableCopy];
@@ -1661,13 +2100,12 @@ NS_INLINE NSString *regexEscape(NSString *string) {
     model->_fileItemGroup = [NSMutableArray array];
     model->_predefinedScanner = _predefinedScanner;
     model->_pkgProvider = _pkgProvider;
-    for (int i = 0; i < [_fileItemGroup count]; i++) {
-        [model->_fileItemGroup addObject:[_fileItemGroup[i] copy]];
+    NSArray<LMFileGroup *> *groups = self.fileItemGroup;
+    for (NSUInteger i = 0; i < [groups count]; i++) {
+        [model->_fileItemGroup addObject:[groups[i] copy]];
     }
     return model;
 }
 
 
 @end
-
-

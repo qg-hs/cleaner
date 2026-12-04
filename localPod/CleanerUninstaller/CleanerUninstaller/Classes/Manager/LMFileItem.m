@@ -91,9 +91,9 @@
 - (NSInteger)size {
     if (!_size) {
 
-        // 优先使用 mdls 或获取大小(直接获取)
+        // 优先使用 mdls 获取 .app 包大小，非 .app 目录直接走磁盘统计，避免 Spotlight 未索引导致 0 B 或额外开销
         NSInteger size = 0;
-        if ([self.path stringByAppendingString:@".app"]) {
+        if ([[self.path pathExtension] caseInsensitiveCompare:@"app"] == NSOrderedSame) {
             size = [MdlsToolsHelper getAppSizeByPath:self.path andFileType:@"app"];
         }
         if (size <= 0) {

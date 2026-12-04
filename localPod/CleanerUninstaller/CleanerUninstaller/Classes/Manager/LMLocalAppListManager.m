@@ -94,6 +94,7 @@
 
 - (void)fullScan:(LMSortType)sortType  byAscendingOrder:(BOOL)ascendingOrder{
     [_scanLock lock];
+    [LMLocalApp invalidateLaunchDaemonCache];
     self->fullScanTime = [[NSDate date] timeIntervalSince1970];
     // get apps(根据 path)
     NSArray<LMLocalApp *> * pathAppArray= [self enumLocalAppsWithPath] ;
@@ -320,6 +321,7 @@
     _isStopScaning = FALSE;
     
     [_scanLock lock];
+    [LMLocalApp invalidateLaunchDaemonCache];
     NSLog(@"%s, scaning...", __FUNCTION__);
     
     NSArray *rawAppList = [self enumLocalAppsWithPath];
@@ -683,6 +685,7 @@
 
 -(void)clearDataAfterStop{
     [PkgUninstallManager clearAfterFinish];
+    [LMLocalApp invalidateLaunchDaemonCache];
 }
 @end
 
